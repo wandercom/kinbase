@@ -162,7 +162,7 @@ pub fn ensure_private_dir(path: &Path, role: &str) -> Result<(), ContractError> 
     // directory owned by someone else.
     // SAFETY: geteuid has no preconditions.
     let euid = unsafe { libc::geteuid() };
-    if metadata.permissions().mode() & 0o777 == 0o700 && metadata.uid() == euid {
+    if metadata.permissions().mode() & 0o7777 == 0o700 && metadata.uid() == euid {
         return Ok(());
     }
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|error| {
@@ -379,19 +379,23 @@ mod tests {
     use super::*;
 
     fn mode_of(path: &Path) -> u32 {
-        fs::metadata(path).unwrap().permissions().mode() & 0o777
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
     }
 
     #[test]
-    fn private_dir_tightens_a_wider_mode_to_0700() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("cache");
-        fs::create_dir(&dir).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fn private_dir_tightens_any_other_mode_to_0700() {
+        // 0o1700 is 0700 plus the sticky bit: the special bits must be cleared too.
+        for mode in [0o755, 0o1700] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().join("cache");
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(mode_of(&dir), mode);
 
-        ensure_private_dir(&dir, "test cache").unwrap();
+            ensure_private_dir(&dir, "test cache").unwrap();
 
-        assert_eq!(mode_of(&dir), 0o700);
+            assert_eq!(mode_of(&dir), 0o700, "starting mode {mode:o}");
+        }
     }
 
     /// `uchg` makes chmod fail with EPERM for the owner, the same refusal a
@@ -406,16 +410,20 @@ mod tests {
         let dir = temp.path().join("cache");
         fs::create_dir(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-        let c_path = CString::new(dir.as_os_str().as_bytes()).unwrap();
+        // Clears the flag on drop, even if an assert below panics, so TempDir can clean up.
+        struct Immutable(CString);
+        impl Drop for Immutable {
+            fn drop(&mut self) {
+                unsafe { libc::chflags(self.0.as_ptr(), 0) };
+            }
+        }
+        let flag = Immutable(CString::new(dir.as_os_str().as_bytes()).unwrap());
         assert_eq!(
-            unsafe { libc::chflags(c_path.as_ptr(), libc::UF_IMMUTABLE as _) },
+            unsafe { libc::chflags(flag.0.as_ptr(), libc::UF_IMMUTABLE as _) },
             0
         );
         assert!(fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).is_err());
 
-        let result = ensure_private_dir(&dir, "test cache");
-
-        unsafe { libc::chflags(c_path.as_ptr(), 0) };
-        result.unwrap();
+        ensure_private_dir(&dir, "test cache").unwrap();
     }
 }

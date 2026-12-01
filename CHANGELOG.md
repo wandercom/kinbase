@@ -37,6 +37,11 @@ Notable changes to Kinbase. Dates are UTC.
   descriptor into the hook. Startup attestation closes such descriptors for a
   hook and names them on stderr; one under the Personal root still fails it.
   Candidate spec amendment 004 records the change.
+- `hooks dispatch` no longer exits 4 (`CONFIG_INVARIANT`, "directory mode
+  cannot be set to 0700") inside a sandbox that mounts `~/.config` read-only,
+  such as Codex's. A private directory already at 0700 and owned by the
+  current user is no longer chmodded; any other mode is still tightened or
+  refused. (#70)
 - A malformed kinbase config at `.kin/config` (one naming `kinbase-repo/`)
   refuses with exit 5 instead of being skipped as Kindex's file.
 - GitHub exports are ordered by one clock: when any export has no date of its
