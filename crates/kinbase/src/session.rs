@@ -530,6 +530,7 @@ pub fn observe(
 
     let repo = std::env::current_dir().map_err(io_error)?;
     let repository_id = crate::repository::repository_id(&repo).ok();
+    let company_destination = company_destination(&launcher, repository_id.as_deref());
     let proof_clock = now_rfc3339_millis();
     let mut records = Vec::new();
     let mut quarantined_observations = Vec::new();
@@ -748,7 +749,7 @@ pub fn observe(
                 let destination = match resolved_destination(
                     destination.as_str(),
                     repository_id.as_deref(),
-                    launcher.shared.company.is_some(),
+                    company_destination.as_deref(),
                 ) {
                     Some(destination) => destination,
                     None => continue,
@@ -762,6 +763,7 @@ pub fn observe(
                     native_id,
                     principal_id,
                     host_instance_id,
+                    repository_id.as_deref(),
                 )? {
                     candidate_records.push(candidate);
                 }
@@ -1874,6 +1876,7 @@ fn build_candidate(
     message_id: &str,
     principal_id: &str,
     host_instance_id: &str,
+    repository_id: Option<&str>,
 ) -> Result<Option<Value>, ContractError> {
     let store = destination_store(destination)?;
     // Shared admissions are minimized and de-identified. Opaque private
@@ -1895,12 +1898,17 @@ fn build_candidate(
     });
     let canonical = crate::json::record_text(&payload)?;
     let payload_digest = sha256_text(&canonical);
-    let candidate_id = format!(
-        "cand_{}",
-        sha256_text(&format!(
-            "{session}\0{message_id}\0{principal_id}\0{destination}\0{payload_digest}"
-        ))
-    );
+    let mut identity =
+        format!("{session}\0{message_id}\0{principal_id}\0{destination}\0{payload_digest}");
+    if company_bound_to_issuer(destination).is_some()
+        && let Some(uuid) = repository_id
+    {
+        // Linked worktrees may share a journal directory. Distinguish
+        // otherwise identical candidates minted in distinct repositories.
+        identity.push('\0');
+        identity.push_str(uuid);
+    }
+    let candidate_id = format!("cand_{}", sha256_text(&identity));
     let repo = std::env::current_dir().map_err(io_error)?;
     let record = json!({
         "candidate_id": candidate_id,
@@ -1921,7 +1929,45 @@ fn build_candidate(
         "hard_block_respected": true,
         "deidentified_tokens": removed
     });
+    // A candidate bound to one of several Companies also names the
+    // repository it came from: admission delivers it only from that
+    // repository with that Company selected (see `admit_candidate`).
+    let mut record = record;
+    if company_bound_to_issuer(destination).is_some()
+        && let (Some(object), Some(uuid)) = (record.as_object_mut(), repository_id)
+    {
+        object.insert("repository_uuid".to_owned(), Value::String(uuid.to_owned()));
+    }
     Ok(Some(record))
+}
+
+/// Where this host sends Company-labelled knowledge from this repository:
+/// the single form's `company:root`; under the named form the selected
+/// Company's issuer-qualified scope. An unknown scope mints no candidate.
+fn company_destination(
+    launcher: &crate::launcher::Launcher,
+    repository_id: Option<&str>,
+) -> Option<String> {
+    launcher.shared.company.as_ref()?;
+    if !launcher.named_form() {
+        return Some("company:root".to_owned());
+    }
+    repository_id?;
+    launcher
+        .company_key_scope()
+        .map(|scope| format!("{}{scope}", crate::selection::COMPANY_ISSUER_DESTINATION))
+}
+
+fn company_bound_to_issuer(destination: &str) -> Option<&str> {
+    destination
+        .strip_prefix(crate::selection::COMPANY_ISSUER_DESTINATION)
+        .filter(|scope| crate::hash::is_sha256(scope))
+}
+
+fn unqualified_named_company(destination: &str) -> bool {
+    destination
+        .strip_prefix("company:")
+        .is_some_and(|id| id != "root" && !id.is_empty())
 }
 
 /// Remove opaque identifiers (long hex, base64-like, or digit-dense tokens)
@@ -2026,7 +2072,12 @@ fn split_sentences_keep(text: &str) -> Vec<String> {
 }
 
 pub fn checkpoint(session: &str, json: bool) -> Result<(), ContractError> {
-    let (record, failure) = checkpoint_internal(session)?;
+    let (record, failure) = checkpoint_internal(
+        session,
+        None,
+        || crate::launcher::Launcher::load().map(std::borrow::Cow::Owned),
+        |failure| crate::output::diagnostic("candidate-admission-failed", failure.clone()),
+    )?;
     if let Some(error) = failure {
         // The checkpoint is written; the command still reports the refusal,
         // and a text reader sees every candidate's outcome with it.
@@ -2046,7 +2097,17 @@ pub fn checkpoint(session: &str, json: bool) -> Result<(), ContractError> {
 /// Checkpoint a session, admitting each automatic candidate on its own.
 /// Returns the checkpoint record and the first admission refusal, if any; the
 /// record (with every candidate's outcome) is written either way.
-pub fn checkpoint_internal(session: &str) -> Result<(Value, Option<ContractError>), ContractError> {
+/// `repo` is the repository the host named for this event (a hook
+/// envelope's `cwd`); without one the process cwd stands in. Admission
+/// checks a candidate against the same repository the launcher selected the
+/// Company for.
+pub(crate) fn checkpoint_internal<'a>(
+    session: &str,
+    repo: Option<&Path>,
+    load_launcher: impl FnOnce()
+        -> Result<std::borrow::Cow<'a, crate::launcher::Launcher>, ContractError>,
+    report_failure: impl Fn(&Value),
+) -> Result<(Value, Option<ContractError>), ContractError> {
     // A failed Company delivery or a crash after journaling is retried by the
     // ordinary session lifecycle; there is no proposal command to drain it.
     // The ledgers hold every session's records and one Stop wants one
@@ -2094,9 +2155,12 @@ pub fn checkpoint_internal(session: &str) -> Result<(Value, Option<ContractError
     // from one session).
     let mut settled = BTreeSet::new();
     let mut first_failure: Option<ContractError> = None;
-    let repo = std::env::current_dir().map_err(io_error)?;
+    let repo = match repo {
+        Some(repo) => repo.to_path_buf(),
+        None => std::env::current_dir().map_err(io_error)?,
+    };
     if !candidates.is_empty() {
-        let launcher = crate::launcher::Launcher::load();
+        let launcher = load_launcher();
         let latest = latest_receipts(&candidates.keys().map(String::as_str).collect());
         let mut decisions_synced = false;
         // Company last, as `observe` admits: a Codebase sibling committed
@@ -2152,7 +2216,7 @@ pub fn checkpoint_internal(session: &str) -> Result<(Value, Option<ContractError
                 Err(error) => {
                     admission_failures += 1;
                     let failure = admission_failure(candidate, &error);
-                    crate::output::diagnostic("candidate-admission-failed", failure.clone());
+                    report_failure(&failure);
                     admissions.push(failure);
                     first_failure.get_or_insert(error);
                 }
@@ -2567,21 +2631,24 @@ mod tests {
     fn a_label_becomes_a_candidate_only_where_its_store_exists() {
         // With Company access configured, company work routes as before.
         assert_eq!(
-            resolved_destination("company", None, true).as_deref(),
+            resolved_destination("company", None, Some("company:root")).as_deref(),
             Some("company:root")
         );
         // Without it there is no null-route noise: no candidate is minted,
         // so no checkpoint reports REPO_UNCERTIFIED for it.
-        assert_eq!(resolved_destination("company", None, false), None);
+        assert_eq!(resolved_destination("company", None, None), None);
         // Codebase keeps its existing rule: certified repository or nothing.
         assert_eq!(
-            resolved_destination("codebase", Some("uuid-1"), false).as_deref(),
+            resolved_destination("codebase", Some("uuid-1"), None).as_deref(),
             Some("codebase:uuid-1")
         );
-        assert_eq!(resolved_destination("codebase", None, true), None);
+        assert_eq!(
+            resolved_destination("codebase", None, Some("company:root")),
+            None
+        );
         // Personal is always available; it is this host's own store.
         assert_eq!(
-            resolved_destination("personal", None, false).as_deref(),
+            resolved_destination("personal", None, None).as_deref(),
             Some("personal")
         );
     }
@@ -3000,7 +3067,9 @@ fn fanout_saga_result(
     base_receipt: &Value,
 ) -> Result<Value, ContractError> {
     let repository = crate::codebase::Repository::discover(repo_root)?;
-    let repository_uuid = crate::repository::repository_id(repo_root)?;
+    let repository_uuid = repository
+        .uuid_hint()
+        .ok_or_else(|| ContractError::repo_uninitialized(&repository.root))?;
     if let Some(bound) = destination.strip_prefix("codebase:") {
         if bound != repository_uuid {
             return Err(ContractError::refused(
@@ -3015,13 +3084,13 @@ fn fanout_saga_result(
     // admission lock; the journal carries the transaction between
     // generations, so the lock is never held across a Company round trip
     // and competing local writers retry from the committed generation.
-    recover_fanout_journal(launcher, &repository, &repository_uuid, Some(candidate_id))?;
+    recover_fanout_journal(launcher, &repository, repository_uuid, Some(candidate_id))?;
     let journal = FanoutJournal::open(&repository, candidate_id, destination)?;
     if destination.starts_with("codebase:") {
         commit_codebase(
             launcher,
             &repository,
-            &repository_uuid,
+            repository_uuid,
             &journal,
             record,
             payload_digest,
@@ -3032,7 +3101,7 @@ fn fanout_saga_result(
         commit_company(
             launcher,
             &repository,
-            &repository_uuid,
+            repository_uuid,
             &journal,
             record,
             payload_digest,
@@ -3056,13 +3125,41 @@ fn reserve_nonce(
     payload_digest: &str,
     receipt_id: &str,
 ) -> Result<(Vec<u8>, Value), ContractError> {
+    let named_company = store == crate::StoreKind::Company && launcher.named_form();
     let bound = || -> Result<Option<(String, Value)>, ContractError> {
-        let Some(canonical) = journal
-            .read("nonce_reservation")
-            .and_then(|marker| crate::json::get_str(&marker, "event_canonical").map(str::to_owned))
-        else {
+        let marker = if named_company {
+            // Absence can begin a reservation. An unreadable reservation is
+            // still durable state and must not be replaced with new bytes.
+            match std::fs::read(journal.marker_path("nonce_reservation")) {
+                Ok(bytes) => Some(
+                    crate::json::parse_strict_value(&bytes)
+                        .map_err(|_| company_journal_mismatch(journal))?,
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => return Err(company_journal_mismatch(journal)),
+            }
+        } else {
+            journal.read("nonce_reservation")
+        };
+        let Some(marker) = marker else {
             return Ok(None);
         };
+        let Some(canonical) = crate::json::get_str(&marker, "event_canonical") else {
+            return if named_company {
+                Err(company_journal_mismatch(journal))
+            } else {
+                Ok(None)
+            };
+        };
+        if named_company {
+            validate_company_reservation(
+                &marker,
+                journal,
+                repository_uuid,
+                payload_digest,
+                canonical,
+            )?;
+        }
         let event = crate::json::parse_strict_value(canonical.as_bytes()).map_err(|error| {
             ContractError::integrity(
                 "DIGEST_MISMATCH",
@@ -3070,7 +3167,7 @@ fn reserve_nonce(
                 "Preserve the journal; the bound event bytes are never reinterpreted.",
             )
         })?;
-        Ok(Some((canonical, event)))
+        Ok(Some((canonical.to_owned(), event)))
     };
     let (mut canonical, mut event) = match bound()? {
         Some(bound) => bound,
@@ -3092,9 +3189,7 @@ fn reserve_nonce(
         if journal.is_complete("nonce_reservation") {
             return Ok((canonical.into_bytes(), event));
         }
-        journal.begin(
-            "nonce_reservation",
-            json!({
+        let mut reservation = json!({
                 "nonce": record.get("nonce").cloned().unwrap_or(Value::Null),
                 "payload_digest": payload_digest,
                 "receipt_id": receipt_id,
@@ -3104,8 +3199,11 @@ fn reserve_nonce(
                 "event_id": event.get("event_id").cloned().unwrap_or(Value::Null),
                 "fact_id": event.get("fact_id").cloned().unwrap_or(Value::Null),
                 "logical_key": event.get("logical_key").cloned().unwrap_or(Value::Null)
-            }),
-        )?;
+        });
+        if named_company {
+            reservation["repository_uuid"] = json!(repository_uuid);
+        }
+        journal.begin("nonce_reservation", reservation)?;
         append_personal_durable(
             "nonce-reservations.jsonl",
             &json!({
@@ -3279,6 +3377,20 @@ fn commit_company(
     receipt_id: &str,
     base_receipt: &Value,
 ) -> Result<Value, ContractError> {
+    // Recovery calls this same write path. Revalidate before reserving an
+    // event or obtaining a client, even when journaled bytes already exist.
+    company_binding_holds(
+        launcher,
+        Some(repository_uuid),
+        &journal.destination,
+        crate::json::get_str(record, "repository_uuid"),
+    )?;
+    if launcher.named_form()
+        && (crate::json::get_str(record, "destination") != Some(journal.destination.as_str())
+            || candidate_digest(record)? != payload_digest)
+    {
+        return Err(company_journal_mismatch(journal));
+    }
     let (_bytes, event) = reserve_nonce(
         launcher,
         repository,
@@ -3404,6 +3516,119 @@ fn commit_company(
         journal.finish()?;
     }
     Ok(summary)
+}
+
+fn company_journal_mismatch(journal: &FanoutJournal) -> ContractError {
+    let candidate_id = journal.candidate_id.as_str();
+    let valid_candidate_id = candidate_id
+        .strip_prefix("cand_")
+        .is_some_and(crate::hash::is_sha256);
+    ContractError::integrity(
+        "DIGEST_MISMATCH",
+        "Company journal does not match its bound candidate or event",
+        "Preserve the journal and inspect it locally before retrying admission.",
+    )
+    .with_detail(json!({
+        "candidate_id": valid_candidate_id.then_some(candidate_id),
+        "journal_marker": "nonce_reservation.json",
+    }))
+}
+
+fn validate_company_reservation(
+    marker: &Value,
+    journal: &FanoutJournal,
+    repository_uuid: &str,
+    payload_digest: &str,
+    canonical: &str,
+) -> Result<(), ContractError> {
+    let field = |name| crate::json::get_str(marker, name);
+    if field("candidate_id") != Some(journal.candidate_id.as_str())
+        || field("destination") != Some(journal.destination.as_str())
+        || field("payload_digest") != Some(payload_digest)
+        || field("event_digest") != Some(sha256_text(canonical).as_str())
+    {
+        return Err(company_journal_mismatch(journal));
+    }
+    if field("repository_uuid") != Some(repository_uuid) {
+        return company_candidate_held("its journal does not establish this repository");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod company_write_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn a_named_company_write_requires_both_repository_and_issuer() {
+        let issuer = "a".repeat(64);
+        let destination = format!("{}{issuer}", crate::selection::COMPANY_ISSUER_DESTINATION);
+        let verify =
+            |scope, repo, source| check_company_binding(true, scope, repo, &destination, source);
+        assert!(verify(Some(&issuer), Some("repo-a"), Some("repo-a")).is_ok());
+        for (scope, repo, source) in [
+            (Some("different-issuer"), Some("repo-a"), Some("repo-a")),
+            (None, Some("repo-a"), Some("repo-a")),
+            (Some(issuer.as_str()), Some("repo-b"), Some("repo-a")),
+            (Some(issuer.as_str()), Some("repo-a"), None),
+        ] {
+            assert_eq!(
+                verify(scope, repo, source).unwrap_err().code,
+                "REPO_UNCERTIFIED"
+            );
+        }
+        assert!(check_company_binding(false, None, None, "company:root", None).is_ok());
+        assert!(
+            check_company_binding(true, Some(&issuer), Some("repo-a"), "company:root", None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_company_reservation_must_match_the_candidate_binding_and_bytes() {
+        let journal = FanoutJournal {
+            dir: std::path::PathBuf::new(),
+            candidate_id: format!("cand_{}", "b".repeat(64)),
+            destination: format!(
+                "{}{}",
+                crate::selection::COMPANY_ISSUER_DESTINATION,
+                "a".repeat(64)
+            ),
+        };
+        let canonical = "{}";
+        let marker = json!({
+            "candidate_id": journal.candidate_id,
+            "destination": journal.destination,
+            "repository_uuid": "repo-a",
+            "payload_digest": "payload",
+            "event_digest": sha256_text(canonical)
+        });
+        assert!(
+            validate_company_reservation(&marker, &journal, "repo-a", "payload", canonical).is_ok()
+        );
+        assert_eq!(
+            validate_company_reservation(&marker, &journal, "repo-b", "payload", canonical)
+                .unwrap_err()
+                .code,
+            "REPO_UNCERTIFIED"
+        );
+        for key in [
+            "candidate_id",
+            "destination",
+            "payload_digest",
+            "event_digest",
+        ] {
+            let mut incomplete = marker.clone();
+            incomplete.as_object_mut().unwrap().remove(key);
+            let error =
+                validate_company_reservation(&incomplete, &journal, "repo-a", "payload", canonical)
+                    .unwrap_err();
+            assert_eq!(error.code, "DIGEST_MISMATCH");
+            let detail = error.detail.unwrap();
+            assert_eq!(detail["candidate_id"], journal.candidate_id);
+            assert_eq!(detail["journal_marker"], "nonce_reservation.json");
+        }
+    }
 }
 
 /// The event with the admitting principal's approval of its exact bytes.
@@ -3737,7 +3962,7 @@ fn write_apology(
         "unknowns.jsonl",
         &unknown.to_value(),
     )?;
-    let apology = json!({
+    let mut apology = json!({
         "apology_id": apology_id,
         "candidate_id": record.get("candidate_id").cloned().unwrap_or(Value::Null),
         "session_id": record.get("session_id").cloned().unwrap_or(Value::Null),
@@ -3765,6 +3990,9 @@ fn write_apology(
         "state": "awaiting_reconcile_or_abandon",
         "unknown_delivered": false
     });
+    if launcher.named_form() {
+        apology["source_repository_uuid"] = record["repository_uuid"].clone();
+    }
     append_personal_durable("apologies.jsonl", &apology)?;
     // The pending saga is also visible to the Company cache so `status`
     // counts it among the orphans awaiting reconcile/abandon.
@@ -3864,7 +4092,6 @@ fn recover_fanout_journal(
             if crate::json::get_str(&reservation, "event_canonical").is_none() {
                 continue;
             }
-            company_retries += 1;
             let payload_digest = crate::json::get_str(&reservation, "payload_digest")
                 .unwrap_or_default()
                 .to_owned();
@@ -3881,7 +4108,7 @@ fn recover_fanout_journal(
                 "state": "pending",
                 "recovered": true
             });
-            let summary = commit_company(
+            let summary = match commit_company(
                 launcher,
                 repository,
                 repository_uuid,
@@ -3890,7 +4117,12 @@ fn recover_fanout_journal(
                 &payload_digest,
                 &receipt_id,
                 &base_receipt,
-            )?;
+            ) {
+                // A held saga survives for its own repository and issuer.
+                Err(error) if error.code == "REPO_UNCERTIFIED" => continue,
+                result => result?,
+            };
+            company_retries += 1;
             let state = crate::json::get_str(&summary, "state").unwrap_or("pending");
             if state == "pending" {
                 company_answering = false;
@@ -3962,6 +4194,7 @@ fn deliver_apology_unknowns(
     repository_uuid: &str,
 ) -> Result<(), ContractError> {
     let destination = format!("codebase:{repository_uuid}");
+    let scope = launcher.company_key_scope();
     let undelivered: Vec<Value> = current_apologies()
         .into_iter()
         .filter(|apology| {
@@ -3969,6 +4202,16 @@ fn deliver_apology_unknowns(
                 && crate::json::get_str(apology, "committed_destination")
                     == Some(destination.as_str())
                 && apology.get("unknown_delivered") != Some(&Value::Bool(true))
+                && crate::json::get_str(apology, "failed_destination").is_some_and(|failed| {
+                    check_company_binding(
+                        launcher.named_form(),
+                        scope.as_deref(),
+                        Some(repository_uuid),
+                        failed,
+                        crate::json::get_str(apology, "source_repository_uuid"),
+                    )
+                    .is_ok()
+                })
         })
         .take(COMPANY_RETRIES_PER_PASS)
         .collect();
@@ -4111,10 +4354,10 @@ pub fn saga_terminal_event_fields(event_id: &str) -> Option<Value> {
 fn resolved_destination(
     label: &str,
     repository_id: Option<&str>,
-    company_configured: bool,
+    company_destination: Option<&str>,
 ) -> Option<String> {
     match label {
-        "company" => company_configured.then(|| "company:root".to_owned()),
+        "company" => company_destination.map(str::to_owned),
         "codebase" => repository_id.map(|uuid| format!("codebase:{uuid}")),
         other => Some(other.to_owned()),
     }
@@ -4123,7 +4366,11 @@ fn resolved_destination(
 pub fn destination_store(destination: &str) -> Result<crate::StoreKind, ContractError> {
     if destination == "personal" {
         Ok(crate::StoreKind::Personal)
-    } else if destination == "company" || destination == "company:root" {
+    } else if destination == "company"
+        || destination == "company:root"
+        || unqualified_named_company(destination)
+        || company_bound_to_issuer(destination).is_some()
+    {
         Ok(crate::StoreKind::Company)
     } else if destination.starts_with("codebase:") && destination.len() > "codebase:".len() {
         Ok(crate::StoreKind::Codebase)
@@ -4577,6 +4824,65 @@ fn repo() -> Result<std::path::PathBuf, ContractError> {
 
 /// Admit exact candidate bytes without consuming human attention. Destination
 /// signatures, content addresses, durable receipts and replay remain mandatory.
+/// A Company candidate is delivered only where it was minted. Under the
+/// named form a checkpoint runs in whatever repository the host stops in, and
+/// the candidates it collects belong to the whole session; delivering by the
+/// checkpoint's repository would send one organization's knowledge to
+/// another's Company. A candidate that does not match is held for a
+/// checkpoint in its own repository, never failed and never delivered.
+fn company_binding_holds(
+    launcher: &crate::launcher::Launcher,
+    repository_uuid: Option<&str>,
+    destination: &str,
+    source_uuid: Option<&str>,
+) -> Result<(), ContractError> {
+    check_company_binding(
+        launcher.named_form(),
+        launcher.company_key_scope().as_deref(),
+        repository_uuid,
+        destination,
+        source_uuid,
+    )
+}
+
+fn check_company_binding(
+    named_form: bool,
+    selected_scope: Option<&str>,
+    repository_uuid: Option<&str>,
+    destination: &str,
+    source_uuid: Option<&str>,
+) -> Result<(), ContractError> {
+    match (named_form, company_bound_to_issuer(destination)) {
+        (false, None) if unqualified_named_company(destination) => {
+            company_candidate_held("its earlier Company binding does not identify an issuer")
+        }
+        (false, None) => Ok(()),
+        (false, Some(_)) => company_candidate_held(
+            "it is bound to one of several Companies and this configuration names one",
+        ),
+        (true, None) => company_candidate_held("its Company binding does not identify an issuer"),
+        (true, Some(bound)) => {
+            if selected_scope != Some(bound) {
+                return company_candidate_held(
+                    "it is bound to a Company other than the one selected here",
+                );
+            }
+            if repository_uuid.is_none() || source_uuid != repository_uuid {
+                return company_candidate_held("it came from another repository");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn company_candidate_held(reason: &str) -> Result<(), ContractError> {
+    Err(ContractError::user_action(
+        "REPO_UNCERTIFIED",
+        format!("candidate held: {reason}"),
+        "It is delivered by a checkpoint in the repository it came from.",
+    ))
+}
+
 fn admit_candidate(
     launcher: &crate::launcher::Launcher,
     repo: &Path,
@@ -4719,6 +5025,21 @@ fn admit_unsettled(
 ) -> Result<Value, ContractError> {
     let candidate = crate::json::get_str(record, "candidate_id").unwrap_or_default();
     let destination = crate::json::get_str(record, "destination").unwrap_or_default();
+    // Checked here, past any settled receipt: a settled candidate delivers
+    // nothing, and every path that can deliver one comes through here.
+    if destination.starts_with("company") {
+        let repository_uuid = if launcher.named_form() {
+            crate::repository::repository_id(repo).ok()
+        } else {
+            None
+        };
+        company_binding_holds(
+            launcher,
+            repository_uuid.as_deref(),
+            destination,
+            crate::json::get_str(record, "repository_uuid"),
+        )?;
+    }
     let receipt_id = receipt_id(candidate, destination, digest);
     let receipt = json!({
         "candidate_id": candidate,
