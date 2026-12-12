@@ -5,6 +5,7 @@
 //! - `status` closes only its own repository's overdue apologies, writes the
 //!   terminal event at the repository root, and the orphaned claim is
 //!   withdrawn by the reducer.
+//! - A statement the repository already holds is not committed again.
 
 mod support;
 
@@ -422,4 +423,217 @@ fn status_closes_only_its_own_overdue_apologies_at_the_repository_root() {
         .filter(|event| event["disposition"] == "orphan_abandoned")
         .count();
     assert_eq!(terminal, 1);
+}
+
+/// `session observe` of one message in `session`, from `directory`, in the
+/// certified world.
+fn observe_in(
+    world: &Certified,
+    directory: &Path,
+    session: &str,
+    id: &str,
+    text: &str,
+    source_kind: &str,
+) -> Value {
+    let event = world._temp.path().join(format!("{session}-{id}.jsonl"));
+    fs::write(
+        &event,
+        jsonl(&[json!({"id": id, "role": "user", "text": text,
+                       "observed_at": now(), "source_kind": source_kind})]),
+    )
+    .expect("event");
+    let output = Command::new(env!("CARGO_BIN_EXE_kinbase"))
+        .current_dir(directory)
+        .args(["session", "observe", session, "--json", "--event"])
+        .arg(&event)
+        .env("HOME", &world.home)
+        .env("XDG_CONFIG_HOME", &world.config_home)
+        .env("XDG_STATE_HOME", world._temp.path().join("state"))
+        .env_remove("KINBASE_COMPANY_URL")
+        .output_alone()
+        .expect("run kinbase");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("observe JSON")
+}
+
+fn admissions_to<'a>(observed: &'a Value, destination: &str) -> Vec<&'a Value> {
+    observed["admissions"]
+        .as_array()
+        .expect("admissions")
+        .iter()
+        .filter(|receipt| {
+            receipt["destination"]
+                .as_str()
+                .is_some_and(|name| name.starts_with(destination))
+        })
+        .collect()
+}
+
+#[test]
+fn a_statement_the_repository_holds_is_not_committed_again() {
+    let world = certified();
+    let statement = "The retry scheduler caps backoff at 30 seconds.";
+    let first = observe_in(
+        &world,
+        &world.repo,
+        "session-a",
+        "m1",
+        statement,
+        "repo_code",
+    );
+    let second = observe_in(
+        &world,
+        &world.repo,
+        "session-b",
+        "m1",
+        statement,
+        "repo_code",
+    );
+    let first = admissions_to(&first, "codebase:");
+    let second = admissions_to(&second, "codebase:");
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(second.len(), 1, "{second:?}");
+    assert_eq!(first[0]["state"], "committed", "{first:?}");
+    assert_eq!(second[0]["state"], "committed", "{second:?}");
+    assert_ne!(first[0]["receipt_id"], second[0]["receipt_id"]);
+    assert_eq!(second[0]["event_id"], first[0]["event_id"], "{second:?}");
+    assert_eq!(second[0]["reused"], true);
+    let events = events_under(&world.repo.join(".kin").join("events"));
+    assert_eq!(events.len(), 1, "{events:?}");
+}
+
+#[test]
+fn a_clone_without_local_receipts_still_reports_the_reuse() {
+    let world = certified();
+    let statement = "The retry scheduler caps backoff at 30 seconds.";
+    observe_in(
+        &world,
+        &world.repo,
+        "session-a",
+        "m1",
+        statement,
+        "repo_code",
+    );
+    // A clone has the committed events and none of `.kin/local`.
+    fs::remove_dir_all(world.repo.join(".kin").join("local").join("receipts")).expect("receipts");
+    let second = observe_in(
+        &world,
+        &world.repo,
+        "session-b",
+        "m1",
+        statement,
+        "repo_code",
+    );
+    let second = admissions_to(&second, "codebase:");
+    assert_eq!(second.len(), 1, "{second:?}");
+    assert_eq!(second[0]["reused"], true, "{second:?}");
+    let events = events_under(&world.repo.join(".kin").join("events"));
+    assert_eq!(events.len(), 1, "{events:?}");
+}
+
+#[test]
+fn sessions_admitting_one_statement_at_once_commit_one_event() {
+    use std::os::fd::AsRawFd as _;
+    let world = certified();
+    // Hold the repository's admission lock while the sessions arrive, so they
+    // all wait for it and then take it in turn.
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(
+            world
+                .repo
+                .join(".git")
+                .join(format!("kinbase-{REPOSITORY}.lock")),
+        )
+        .expect("lock file");
+    // SAFETY: flock on a descriptor this test owns.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let statement = "The retry scheduler caps backoff at 30 seconds.";
+    let observers: Vec<_> = (0..6)
+        .map(|session| {
+            let event = world._temp.path().join(format!("race-{session}.jsonl"));
+            fs::write(
+                &event,
+                jsonl(&[json!({"id": "m1", "role": "user", "text": statement,
+                               "observed_at": now(), "source_kind": "repo_code"})]),
+            )
+            .expect("event");
+            Command::new(env!("CARGO_BIN_EXE_kinbase"))
+                .current_dir(&world.repo)
+                .args([
+                    "session",
+                    "observe",
+                    &format!("race-{session}"),
+                    "--json",
+                    "--event",
+                ])
+                .arg(&event)
+                .env("HOME", &world.home)
+                .env("XDG_CONFIG_HOME", &world.config_home)
+                .env("XDG_STATE_HOME", world._temp.path().join("state"))
+                .env_remove("KINBASE_COMPANY_URL")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn_alone()
+                .expect("spawn observe")
+        })
+        .collect();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    // SAFETY: releasing the lock taken above.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+    for observer in observers {
+        let output = observer.wait_with_output().expect("observe");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let events = events_under(&world.repo.join(".kin").join("events"));
+    assert_eq!(events.len(), 1, "{} events", events.len());
+}
+
+/// The Company admission of a message that also made a Codebase claim.
+fn company_receipt(observed: &Value) -> Value {
+    let receipts = admissions_to(observed, "company");
+    assert_eq!(receipts.len(), 1, "{observed}");
+    receipts[0].clone()
+}
+
+#[test]
+fn a_company_failure_owes_no_apology_for_an_event_another_candidate_signed() {
+    let claims = "The retry scheduler caps backoff at 30 seconds. The company-wide policy \
+                  requires every team to review retry limits.";
+    // Control: the Codebase event is this message's own, so Company's failure
+    // owes it an apology.
+    let own = certified();
+    let observed = observe_in(&own, &own.repo, "session-a", "m1", claims, "repo_code");
+    let apologies = company_receipt(&observed)["apology_ids"].clone();
+    assert_eq!(apologies.as_array().map(Vec::len), Some(1), "{observed}");
+
+    // The Codebase event was signed for an earlier prompt. Withdrawing it
+    // with an abandoned apology would take that prompt's support away.
+    let world = certified();
+    observe_in(
+        &world,
+        &world.repo,
+        "session-a",
+        "m1",
+        "The retry scheduler caps backoff at 30 seconds.",
+        "repo_code",
+    );
+    let observed = observe_in(&world, &world.repo, "session-b", "m1", claims, "repo_code");
+    let codebase = admissions_to(&observed, "codebase:");
+    assert_eq!(codebase[0]["reused"], true, "{observed}");
+    let apologies = company_receipt(&observed)["apology_ids"].clone();
+    assert_eq!(apologies.as_array().map(Vec::len), Some(0), "{observed}");
+    assert!(!world.personal.join("apologies.jsonl").exists());
 }
