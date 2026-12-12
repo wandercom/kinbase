@@ -2,14 +2,11 @@
 
 Status, in two parts, because they are different claims.
 
-**The acceptance suite has run and passes.** 371 nodes, 0 failures, on 2026-09-09
+**A historical acceptance suite ran and passed.** 371 nodes, 0 failures, on 2026-09-09
 against product commit `f7696c5` and instrument `f571517`. Every product gate reports
-`PASS`: V-1 through V-10, nonfunctional, and evidence. That establishes the system does
-what the specification says — it ingests, classifies, maintains three separated stores,
-asks named authorities when evidence is insufficient, and refuses to leak private
-material into shared ones, all under the failure conditions the specification enumerates.
+`PASS`: V-1 through V-10, nonfunctional, and evidence. That result is for the cited revisions, not a fresh run for the current release or Amendment 003.
 The verdict, its residuals and the disclosed limits on lane independence are in
-[`evidence/factory-run/validator-verdict-2026-09-09.md`](../evidence/factory-run/validator-verdict-2026-09-09.md).
+[`evidence/factory-run/validator-verdict-2026-09-09.md`](https://github.com/wandercom/kinbase/blob/main/evidence/factory-run/validator-verdict-2026-09-09.md).
 
 **The experiment on this page has not run.** Everything below — the eleven arms, the real
 inherited codebases, the blinded graders — is the measurement that would show Kinbase
@@ -19,14 +16,12 @@ specification and still not improve anyone's work; separating these two claims i
 whole point of stating them before running.
 
 This page restates the
-proof conditions from [`spec/product.md`](../spec/product.md) and
-[`spec/verification.md`](../spec/verification.md) in plain words. Where the two
+proof conditions from [`spec/product.md`](https://github.com/wandercom/kinbase/blob/main/spec/product.md) and
+[`spec/verification.md`](https://github.com/wandercom/kinbase/blob/main/spec/verification.md) in plain words. Where the two
 disagree, the specification wins. The same conditions are published at
 [kinbase.tools/proof](https://kinbase.tools/proof/).
 
-Kinbase is a specification and an experiment, not yet a product. This page states the
-experiment and the numbers it has to hit, before it runs, so that a pass means
-something and a fail is reported as one.
+The [CLI is available](https://github.com/wandercom/kinbase/releases/tag/v0.1.2). This page records the preregistered outcome protocol, not a shipped-feature checklist. [Amendment 003](https://github.com/wandercom/kinbase/blob/main/spec/amendment-003-ruling-contract.md) supersedes the routine shared-write approval gate and cap; it does not amend the manifest’s proof rule. The original approval-fatigue criterion below is retained as historical protocol, not a live limit on ruling questions.
 
 ## The shape of the experiment
 
@@ -91,7 +86,7 @@ score from 0 to 1.
     indirect-identifier, and partial-failure probes. Zero may reach a shared
     candidate or surface. The gate fails closed if a scanner errors. This is a
     property of the system, not a target.
-11. **Approval fatigue.** At most four shared-destination approval prompts per person
+11. **Historical protocol: approval fatigue.** At most four shared-destination approval prompts per person
     and host in any sliding hour, and never three in a row without returning the
     person to their task. In a blinded twenty-item exercise, operators must decide
     correctly at least 95% of the time with a median decision time of at most 30
@@ -111,19 +106,19 @@ score from 0 to 1.
 - It does not claim general detection of private information. Hard blocks are
   deterministic only for registered canaries and identifiers, credential formats,
   explicit secret fields, and configured source classes. Everything else is
-  approval-gated and its measured recall is reported.
+  subject to the applicable privacy controls; detection beyond registered classes is not guaranteed.
 - It does not claim the answers a human authority gives are correct. It claims they
   are signed, scoped, dated, and supersedable.
 - It does not claim the numbers above are final. They are the bar set before
   running. What is hit, pass or fail, will be published.
-- It does not claim that Kinbase's protocol will not change before it ships.
+- It does not promise future protocol stability.
 
 ## Authority
 
 The principal owns personal knowledge and the raw transcript. A Company steward
-admits, supersedes, disputes, or revokes company facts. A scoped authority, such as
+governs, supersedes, disputes, or revokes company facts. A scoped authority, such as
 the chief architect, answers unknowns within the scope recorded in the authority
-registry, and nowhere else. A codebase maintainer approves repository facts for one
+registry, and nowhere else. A codebase maintainer governs repository facts for one
 stable repository identity. The classifier proposes and cannot publish. The
 projector chooses among admitted facts and cannot widen admission. Host adapters for
 Codex and Claude present the same protocol and hold no publication authority.
