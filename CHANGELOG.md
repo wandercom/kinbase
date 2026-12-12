@@ -4,6 +4,38 @@ Notable changes to Kinbase. Dates are UTC.
 
 ## Unreleased
 
+### Added
+
+- `kinbase compact-facts` collapses the events that repeat an assertion,
+  which stores admitted before held facts are full of, to the earliest of
+  each, in the Personal store and in the Codebase store of each `--repo`. It
+  points the receipts that named a deleted event at the kept one, gives every
+  Personal receipt the `event_digest` a later admission holds its event by,
+  and marks Core facts that repeat a current statement `duplicate`. An event
+  a published manifest lists is never deleted, an event an earlier
+  retraction recorded is never the one kept, and two `--repo` paths to one
+  repository are refused. Without `--apply` it only reports.
+- Retracting the Core fact that made a statement current makes the earliest
+  remaining duplicate of it current.
+- `kinbase retract` withdraws what selected source prompts became, in every
+  store this machine wrote it to. `--harness-turns` selects prompts whose text
+  opens with a harness frame, which is what earlier versions recorded as the
+  person's words; `--message` and `--session` select by id. With `--apply` it
+  appends a record per prompt to the Personal store's `retractions.jsonl`, marks
+  the derived Personal facts `retracted`, deletes the admitted events from the
+  Personal store and from the Codebase store of each `--repo`, and removes the
+  prompt's records from the Personal ledgers. The ledgers are rewritten the way
+  a dream compacts them, under the dream lease, and each replaced ledger is kept
+  as a dated backup for a week. Each `--repo` is also cleaned of the events
+  earlier retractions recorded, so other clones and worktrees can be visited
+  later. Without `--apply` it only reports. A deleted Codebase event's local
+  receipt is removed with it, the retraction record lists the atom ids, and the
+  plan lists Company events it leaves in the remote under
+  `company_events_not_deleted`. Each `--repo` report names the published
+  manifests that still list a deleted event under
+  `manifests_listing_retracted_events`. fsck classifies the store INCOMPLETE
+  against them, and publishing a new manifest does not change that.
+
 ### Changed
 
 - A statement goes to the Company only when it claims organization-wide
@@ -32,6 +64,42 @@ Notable changes to Kinbase. Dates are UTC.
 
 ### Fixed
 
+- A user turn the host's harness wrote is no longer recorded as the person's
+  prompt. Claude Code delivers background-task notifications, subagent and
+  peer hand-backs (with or without their `<agent-message>` envelope),
+  coordinator messages, compaction summaries, interruption
+  markers, local command output and bare system reminders through
+  UserPromptSubmit and records them as `user` transcript lines. Each sentence
+  of a subagent's report became a Personal claim in the person's voice,
+  admitted at full confidence. The hook now skips a prompt that opens with one
+  of these frames once leading reminder blocks are set aside. `ingest
+  claude_jsonl` skips a line marked `isMeta` or `isCompactSummary`, decides by
+  `origin` when the line has one (`human` is kept), judges older lines by
+  their frame, and counts what it skipped under `skipped_source_records`.
+
+- A statement the destination already holds is not signed again. Admitting
+  the same statement from another prompt used to add one event per prompt, and
+  a Codebase store commits each one to the repository: one Personal store held
+  61,216 events for 19,260 facts, and one repository 3,655 for 672. Personal
+  and Codebase admission now return the event the store holds when it makes
+  the same assertion from the same signer (everything but when it was signed
+  and which candidate it came from), and the receipt says `"reused": true`.
+  A Codebase event is not held once the store names it or withdraws or closes
+  its fact afterwards; a fact withdrawn before the held event was asserted
+  does not stop it. Two sessions admitting one statement at once sign one
+  Codebase event, and a Company failure after a reused admission opens no
+  apology against the event it reused.
+  Personal receipts now carry `event_digest`, which is how a later admission
+  finds the held event; receipts written before this find nothing, so the next
+  admission of such a statement signs it once more.
+- A Personal candidate is admitted once when the observe worker and a Stop
+  admit it at the same moment. Both found no receipt and both signed an event,
+  and only one receipt was kept (6,508 events in one store had no receipt).
+  Personal admissions now run under a lock in the Personal store and read the
+  receipts inside it.
+- Core keeps one current Personal fact per statement. Each atom added its own
+  current row, so 12,708 current rows held 4,130 statements. A fact whose
+  statement is already current is recorded as `duplicate`, which readers skip.
 - `hooks dispatch` no longer exits 4 (`CONFIG_INVARIANT`, "inherited
   descriptor(s) outside the frozen allowlist") when the host leaks an open
   descriptor into the hook. Startup attestation closes such descriptors for a

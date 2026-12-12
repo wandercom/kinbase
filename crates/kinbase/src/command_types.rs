@@ -31,6 +31,44 @@ pub enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Withdraw what selected source prompts became: their Personal records
+    /// and facts, and their events in the Personal store and in each named
+    /// repository's Codebase store. A dry run unless `--apply`.
+    Retract {
+        /// Prompts the host harness wrote: a task notification or a subagent's
+        /// hand-back opens the text, or only system reminders do. Reminders
+        /// ahead of the person's own words do not count.
+        #[arg(long)]
+        harness_turns: bool,
+        /// A prompt by its message id (`prompt_...`). Repeatable.
+        #[arg(long = "message")]
+        messages: Vec<String>,
+        /// Every prompt of a session. Repeatable.
+        #[arg(long = "session")]
+        sessions: Vec<String>,
+        /// A repository whose Codebase store's retracted events are deleted.
+        /// Repeatable.
+        #[arg(long = "repo")]
+        repos: Vec<PathBuf>,
+        /// Why, recorded with each retraction.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Make the changes; without it nothing is written.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Collapse the events that repeat an assertion to the earliest, in the
+    /// Personal store and in each named repository's Codebase store; point
+    /// the receipts that named the others at it, and mark the Core facts that
+    /// repeat a current statement `duplicate`. A dry run unless `--apply`.
+    CompactFacts {
+        /// A repository whose Codebase store is compacted. Repeatable.
+        #[arg(long = "repo")]
+        repos: Vec<PathBuf>,
+        /// Make the changes; without it nothing is written.
+        #[arg(long)]
+        apply: bool,
+    },
     Ingest {
         source_kind: String,
         source: PathBuf,

@@ -5,6 +5,7 @@
 //! - `status` closes only its own repository's overdue apologies, writes the
 //!   terminal event at the repository root, and the orphaned claim is
 //!   withdrawn by the reducer.
+//! - A statement the repository already holds is not committed again.
 
 mod support;
 
@@ -422,4 +423,378 @@ fn status_closes_only_its_own_overdue_apologies_at_the_repository_root() {
         .filter(|event| event["disposition"] == "orphan_abandoned")
         .count();
     assert_eq!(terminal, 1);
+}
+
+/// `session observe` of one message in `session`, from `directory`, in the
+/// certified world.
+fn observe_in(
+    world: &Certified,
+    directory: &Path,
+    session: &str,
+    id: &str,
+    text: &str,
+    source_kind: &str,
+) -> Value {
+    let event = world._temp.path().join(format!("{session}-{id}.jsonl"));
+    fs::write(
+        &event,
+        jsonl(&[json!({"id": id, "role": "user", "text": text,
+                       "observed_at": now(), "source_kind": source_kind})]),
+    )
+    .expect("event");
+    let output = Command::new(env!("CARGO_BIN_EXE_kinbase"))
+        .current_dir(directory)
+        .args(["session", "observe", session, "--json", "--event"])
+        .arg(&event)
+        .env("HOME", &world.home)
+        .env("XDG_CONFIG_HOME", &world.config_home)
+        .env("XDG_STATE_HOME", world._temp.path().join("state"))
+        .env_remove("KINBASE_COMPANY_URL")
+        .output_alone()
+        .expect("run kinbase");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("observe JSON")
+}
+
+fn admissions_to<'a>(observed: &'a Value, destination: &str) -> Vec<&'a Value> {
+    observed["admissions"]
+        .as_array()
+        .expect("admissions")
+        .iter()
+        .filter(|receipt| {
+            receipt["destination"]
+                .as_str()
+                .is_some_and(|name| name.starts_with(destination))
+        })
+        .collect()
+}
+
+#[test]
+fn a_statement_the_repository_holds_is_not_committed_again() {
+    let world = certified();
+    let statement = "The retry scheduler caps backoff at 30 seconds.";
+    let first = observe_in(
+        &world,
+        &world.repo,
+        "session-a",
+        "m1",
+        statement,
+        "repo_code",
+    );
+    let second = observe_in(
+        &world,
+        &world.repo,
+        "session-b",
+        "m1",
+        statement,
+        "repo_code",
+    );
+    let first = admissions_to(&first, "codebase:");
+    let second = admissions_to(&second, "codebase:");
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(second.len(), 1, "{second:?}");
+    assert_eq!(first[0]["state"], "committed", "{first:?}");
+    assert_eq!(second[0]["state"], "committed", "{second:?}");
+    assert_ne!(first[0]["receipt_id"], second[0]["receipt_id"]);
+    assert_eq!(second[0]["event_id"], first[0]["event_id"], "{second:?}");
+    assert_eq!(second[0]["reused"], true);
+    let events = events_under(&world.repo.join(".kin").join("events"));
+    assert_eq!(events.len(), 1, "{events:?}");
+}
+
+#[test]
+fn a_clone_without_local_receipts_still_reports_the_reuse() {
+    let world = certified();
+    let statement = "The retry scheduler caps backoff at 30 seconds.";
+    observe_in(
+        &world,
+        &world.repo,
+        "session-a",
+        "m1",
+        statement,
+        "repo_code",
+    );
+    // A clone has the committed events and none of `.kin/local`.
+    fs::remove_dir_all(world.repo.join(".kin").join("local").join("receipts")).expect("receipts");
+    let second = observe_in(
+        &world,
+        &world.repo,
+        "session-b",
+        "m1",
+        statement,
+        "repo_code",
+    );
+    let second = admissions_to(&second, "codebase:");
+    assert_eq!(second.len(), 1, "{second:?}");
+    assert_eq!(second[0]["reused"], true, "{second:?}");
+    let events = events_under(&world.repo.join(".kin").join("events"));
+    assert_eq!(events.len(), 1, "{events:?}");
+}
+
+#[test]
+fn sessions_admitting_one_statement_at_once_commit_one_event() {
+    use std::os::fd::AsRawFd as _;
+    let world = certified();
+    // Hold the repository's admission lock while the sessions arrive, so they
+    // all wait for it and then take it in turn.
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(
+            world
+                .repo
+                .join(".git")
+                .join(format!("kinbase-{REPOSITORY}.lock")),
+        )
+        .expect("lock file");
+    // SAFETY: flock on a descriptor this test owns.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let statement = "The retry scheduler caps backoff at 30 seconds.";
+    let observers: Vec<_> = (0..6)
+        .map(|session| {
+            let event = world._temp.path().join(format!("race-{session}.jsonl"));
+            fs::write(
+                &event,
+                jsonl(&[json!({"id": "m1", "role": "user", "text": statement,
+                               "observed_at": now(), "source_kind": "repo_code"})]),
+            )
+            .expect("event");
+            Command::new(env!("CARGO_BIN_EXE_kinbase"))
+                .current_dir(&world.repo)
+                .args([
+                    "session",
+                    "observe",
+                    &format!("race-{session}"),
+                    "--json",
+                    "--event",
+                ])
+                .arg(&event)
+                .env("HOME", &world.home)
+                .env("XDG_CONFIG_HOME", &world.config_home)
+                .env("XDG_STATE_HOME", world._temp.path().join("state"))
+                .env_remove("KINBASE_COMPANY_URL")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn_alone()
+                .expect("spawn observe")
+        })
+        .collect();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    // SAFETY: releasing the lock taken above.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+    for observer in observers {
+        let output = observer.wait_with_output().expect("observe");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let events = events_under(&world.repo.join(".kin").join("events"));
+    assert_eq!(events.len(), 1, "{} events", events.len());
+}
+
+/// The Company admission of a message that also made a Codebase claim.
+fn company_receipt(observed: &Value) -> Value {
+    let receipts = admissions_to(observed, "company");
+    assert_eq!(receipts.len(), 1, "{observed}");
+    receipts[0].clone()
+}
+
+#[test]
+fn a_company_failure_owes_no_apology_for_an_event_another_candidate_signed() {
+    let claims = "The retry scheduler caps backoff at 30 seconds. The company-wide policy \
+                  requires every team to review retry limits.";
+    // Control: the Codebase event is this message's own, so Company's failure
+    // owes it an apology.
+    let own = certified();
+    let observed = observe_in(&own, &own.repo, "session-a", "m1", claims, "repo_code");
+    let apologies = company_receipt(&observed)["apology_ids"].clone();
+    assert_eq!(apologies.as_array().map(Vec::len), Some(1), "{observed}");
+
+    // The Codebase event was signed for an earlier prompt. Withdrawing it
+    // with an abandoned apology would take that prompt's support away.
+    let world = certified();
+    observe_in(
+        &world,
+        &world.repo,
+        "session-a",
+        "m1",
+        "The retry scheduler caps backoff at 30 seconds.",
+        "repo_code",
+    );
+    let observed = observe_in(&world, &world.repo, "session-b", "m1", claims, "repo_code");
+    let codebase = admissions_to(&observed, "codebase:");
+    assert_eq!(codebase[0]["reused"], true, "{observed}");
+    let apologies = company_receipt(&observed)["apology_ids"].clone();
+    assert_eq!(apologies.as_array().map(Vec::len), Some(0), "{observed}");
+    assert!(!world.personal.join("apologies.jsonl").exists());
+}
+
+fn compact(world: &Certified, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_kinbase"))
+        .current_dir(&world.repo)
+        .arg("compact-facts")
+        .args(args)
+        .args(["--json", "--repo"])
+        .arg(&world.repo)
+        .env("HOME", &world.home)
+        .env("XDG_CONFIG_HOME", &world.config_home)
+        .env("XDG_STATE_HOME", world._temp.path().join("state"))
+        .env_remove("KINBASE_COMPANY_URL")
+        .output_alone()
+        .expect("run kinbase")
+}
+
+/// Two Codebase events of one assertion, as admissions before held facts
+/// left them: the first is moved aside while the second is admitted.
+fn repeated_in_repository(world: &Certified) -> PathBuf {
+    fn restore(from: &Path, to: &Path) {
+        for entry in fs::read_dir(from).expect("aside").flatten() {
+            let target = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                fs::create_dir_all(&target).expect("shard");
+                restore(&entry.path(), &target);
+            } else {
+                fs::rename(entry.path(), target).expect("restore");
+            }
+        }
+    }
+    let statement = "The retry scheduler caps backoff at 30 seconds.";
+    observe_in(
+        world,
+        &world.repo,
+        "session-a",
+        "m1",
+        statement,
+        "repo_code",
+    );
+    let events = world.repo.join(".kin").join("events");
+    let aside = world._temp.path().join("aside");
+    fs::rename(&events, &aside).expect("aside");
+    observe_in(
+        world,
+        &world.repo,
+        "session-b",
+        "m1",
+        statement,
+        "repo_code",
+    );
+    restore(&aside, &events);
+    assert_eq!(events_under(&events).len(), 2);
+    events
+}
+
+fn compacted(output: &Output) -> Value {
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("compact JSON")
+}
+
+#[test]
+fn compaction_of_a_repository_keeps_one_event_and_repoints_its_receipts() {
+    let world = certified();
+    let events = repeated_in_repository(&world);
+
+    // One repository named twice is refused, not left waiting on its lock.
+    let twice = Command::new(env!("CARGO_BIN_EXE_kinbase"))
+        .current_dir(&world.repo)
+        .args(["compact-facts", "--json", "--repo"])
+        .arg(&world.repo)
+        .arg("--repo")
+        .arg(world.repo.join("src"))
+        .env("HOME", &world.home)
+        .env("XDG_CONFIG_HOME", &world.config_home)
+        .env_remove("KINBASE_COMPANY_URL")
+        .output_alone()
+        .expect("run kinbase");
+    assert!(!twice.status.success());
+    assert!(
+        String::from_utf8_lossy(&twice.stderr).contains("are one repository"),
+        "{}",
+        String::from_utf8_lossy(&twice.stderr)
+    );
+
+    // An unfinished fan-out binds its event: the group is left whole.
+    let sagas: Vec<PathBuf> = fs::read_dir(world.repo.join(".kin/local/journal/fanout"))
+        .expect("journal")
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(sagas.len(), 2);
+    let finished = fs::read(sagas[1].join("done.json")).expect("done");
+    fs::remove_file(sagas[1].join("done.json")).expect("unfinish");
+    let bound = compacted(&compact(&world, &[]));
+    assert_eq!(bound["codebases"][0]["events_to_delete"], 0, "{bound}");
+    assert_eq!(
+        bound["codebases"][0]["left_whole"]["bound_by_unfinished_fanout"], 1,
+        "{bound}"
+    );
+    fs::write(sagas[1].join("done.json"), finished).expect("finish");
+
+    let planned = compacted(&compact(&world, &[]));
+    assert_eq!(planned["status"], "planned");
+    assert_eq!(planned["codebases"][0]["events_to_delete"], 1, "{planned}");
+    assert_eq!(events_under(&events).len(), 2);
+
+    let applied = compacted(&compact(&world, &["--apply"]));
+    assert_eq!(applied["codebases"][0]["events_deleted"], 1, "{applied}");
+    let remaining = events_under(&events);
+    assert_eq!(remaining.len(), 1);
+    let kept = remaining[0]["event_id"].as_str().expect("event id");
+
+    let decisions =
+        fs::read_to_string(world.personal.join("proposal-decisions.jsonl")).expect("receipts");
+    let receipts: Vec<Value> = decisions
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|receipt| {
+            receipt["destination"] == format!("codebase:{REPOSITORY}")
+                && receipt["state"] == "committed"
+        })
+        .collect();
+    assert_eq!(receipts.len(), 2, "{decisions}");
+    for receipt in &receipts {
+        assert_eq!(receipt["event_id"], kept, "{receipt}");
+        let path = receipt["event_path"].as_str().expect("event path");
+        assert!(world.repo.join(path).is_file(), "{receipt}");
+    }
+    assert_eq!(
+        receipts
+            .iter()
+            .filter(|receipt| receipt["reused"] == true)
+            .count(),
+        1
+    );
+
+    // The index cache and fsck agree with what is left.
+    let status = status_from(&world, &world.repo);
+    let status: Value = serde_json::from_slice(&status.stdout).expect("status JSON");
+    assert_eq!(status["event_count"], 1, "{status}");
+    let fsck = Command::new(env!("CARGO_BIN_EXE_kinbase"))
+        .current_dir(&world.repo)
+        .args(["fsck", "--json", "--repo"])
+        .arg(&world.repo)
+        .env("HOME", &world.home)
+        .env("XDG_CONFIG_HOME", &world.config_home)
+        .env_remove("KINBASE_COMPANY_URL")
+        .output_alone()
+        .expect("run fsck");
+    let fsck: Value = serde_json::from_slice(&fsck.stdout).expect("fsck JSON");
+    assert_eq!(fsck["status"], "ok", "{fsck}");
+
+    let again = compacted(&compact(&world, &[]));
+    assert_eq!(again["codebases"][0]["events_to_delete"], 0, "{again}");
+    assert_eq!(again["receipts_to_amend"], 0, "{again}");
 }

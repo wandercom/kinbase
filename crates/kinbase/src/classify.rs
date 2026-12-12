@@ -25,6 +25,52 @@ pub fn source_kind_is_supported(source_kind: &str) -> bool {
     )
 }
 
+/// The frames a host harness opens a user turn with when the harness, not the
+/// person, wrote it: a background task's notification, a subagent's or another
+/// session's hand-back, a coordinator's message, a compaction summary, an
+/// interruption marker or a local command's output. Claude Code delivers these
+/// through UserPromptSubmit and records them as `user` lines, so each sentence
+/// of a subagent's report became a Personal claim in the person's voice.
+const HARNESS_TURN_PREFIXES: &[&str] = &[
+    "<task-notification>",
+    "[SYSTEM NOTIFICATION - NOT USER INPUT]",
+    "[Subagent hand-back]",
+    "Another Claude session sent a message",
+    "<agent-message from=",
+    "The coordinator sent a message",
+    "<teammate-message",
+    "This session is being continued from a previous conversation",
+    "[Request interrupted by user",
+    "<local-command-stdout>",
+];
+
+const REMINDER_OPEN: &str = "<system-reminder>";
+const REMINDER_CLOSE: &str = "</system-reminder>";
+
+/// Whether a user turn's text is one the host harness wrote. Leading system
+/// reminders are set aside first: a turn that is only reminders is the
+/// harness's, and one with the person's words after them is the person's. Of
+/// what remains, only the start counts, so a person who pastes or quotes a
+/// notification after their own words still wrote the turn.
+pub fn is_harness_turn(text: &str) -> bool {
+    let mut rest = text.trim_start();
+    let mut reminders = false;
+    while let Some(after_open) = rest.strip_prefix(REMINDER_OPEN) {
+        reminders = true;
+        match after_open.find(REMINDER_CLOSE) {
+            Some(end) => rest = after_open[end + REMINDER_CLOSE.len()..].trim_start(),
+            // An unclosed reminder runs to the end of the turn.
+            None => return true,
+        }
+    }
+    if rest.is_empty() {
+        return reminders;
+    }
+    HARNESS_TURN_PREFIXES
+        .iter()
+        .any(|prefix| rest.starts_with(prefix))
+}
+
 pub fn atomize(
     source_kind: &str,
     native_id: &str,
@@ -141,5 +187,48 @@ fn infer_kind(statement: &str) -> String {
         "decision".to_owned()
     } else {
         "observation".to_owned()
+    }
+}
+
+#[cfg(test)]
+mod harness_turn_tests {
+    use super::is_harness_turn;
+
+    #[test]
+    fn a_turn_the_harness_wrote_is_recognized() {
+        for text in [
+            "<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>",
+            "[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated background-task event.",
+            "Another Claude session sent a message:\n<agent-message from=\"a1\">\n[Subagent hand-back] The report follows.",
+            "[Subagent hand-back] The text below is the final report of a subagent.",
+            "<agent-message from=\"a7d7\"> [Subagent hand-back] The text below is the report.",
+            "The coordinator sent a message while you were working:\nReview comment on #161.",
+            "<teammate-message teammate_id=\"t1\">Done.</teammate-message>",
+            "<system-reminder>\nYour final report is delivered through SubagentHandback.",
+            "<system-reminder>\nYour final report is delivered through SubagentHandback.\n</system-reminder>",
+            "<system-reminder>a</system-reminder> <system-reminder>b</system-reminder>",
+            "<system-reminder>a</system-reminder>\n<task-notification>\n<task-id>a3</task-id>",
+            "This session is being continued from a previous conversation that ran out of context.",
+            "[Request interrupted by user]",
+            "[Request interrupted by user for tool use]",
+            "<local-command-stdout>Set model to opus</local-command-stdout>",
+            "  \n<task-notification>\n<task-id>a2</task-id>",
+        ] {
+            assert!(is_harness_turn(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_turn_the_person_wrote_is_kept_even_when_it_quotes_a_frame() {
+        for text in [
+            "Keep the scheduler retries bounded.",
+            "Why did this arrive?\n<task-notification>\n<task-id>a1</task-id>",
+            "What does [SYSTEM NOTIFICATION - NOT USER INPUT] mean?",
+            "<system-reminder>\nToday is Friday.\n</system-reminder> Keep the retries bounded.",
+            "<command-name>/review</command-name>\n<command-args>the retry change</command-args>",
+            "",
+        ] {
+            assert!(!is_harness_turn(text), "{text}");
+        }
     }
 }

@@ -202,6 +202,8 @@ impl PrivateStore {
                  CREATE TABLE IF NOT EXISTS personal_facts(
                     fact_id TEXT PRIMARY KEY, logical_key TEXT NOT NULL, record TEXT NOT NULL,
                     created_at TEXT NOT NULL, status TEXT NOT NULL);
+                 CREATE INDEX IF NOT EXISTS personal_facts_statement
+                    ON personal_facts(json_extract(record, '$.statement'));
                  CREATE TABLE IF NOT EXISTS sessions(
                     session_id TEXT PRIMARY KEY, host TEXT NOT NULL, repository_id TEXT,
                     started_at TEXT NOT NULL, ended_at TEXT, status TEXT NOT NULL, record TEXT NOT NULL);
@@ -762,6 +764,14 @@ impl PrivateStore {
 
     // ----- personal facts -----
 
+    /// A current Personal fact whose statement an earlier current fact states.
+    const LATER_CURRENT: &str = "status='current' AND EXISTS (
+    SELECT 1 FROM personal_facts AS earlier
+    WHERE earlier.status='current'
+      AND json_extract(earlier.record, '$.statement') = json_extract(personal_facts.record, '$.statement')
+      AND (earlier.created_at < personal_facts.created_at
+           OR (earlier.created_at = personal_facts.created_at AND earlier.fact_id < personal_facts.fact_id)))";
+
     pub fn upsert_personal_fact(&self, fact: &Value, now: &str) -> Result<bool, ContractError> {
         let fact_id = crate::json::get_str(fact, "fact_id")
             .unwrap_or_default()
@@ -769,14 +779,132 @@ impl PrivateStore {
         let logical_key = crate::json::get_str(fact, "logical_key")
             .unwrap_or_default()
             .to_owned();
+        // A statement another current fact states is recorded as a
+        // `duplicate`, which no reader takes as current: each atom used to
+        // add its own current row, so one statement repeated across prompts
+        // stood as many facts (12,708 current rows held 4,130 statements).
+        // The row stays, so the statement can become current again through
+        // it when the fact that stated it first is retracted.
+        let statement = crate::json::get_str(fact, "statement");
+        let status = if self.statement_is_current(statement)? {
+            "duplicate"
+        } else {
+            "current"
+        };
         let inserted = self
             .connection
             .execute(
-                "INSERT OR IGNORE INTO personal_facts(fact_id, logical_key, record, created_at, status) VALUES (?1, ?2, ?3, ?4, 'current')",
-                params![fact_id, logical_key, canonical_record(fact)?, now],
+                "INSERT OR IGNORE INTO personal_facts(fact_id, logical_key, record, created_at, status) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![fact_id, logical_key, canonical_record(fact)?, now, status],
             )
             .map_err(sqlite_error("personal fact"))?;
-        Ok(inserted == 1)
+        Ok(inserted == 1 && status == "current")
+    }
+
+    fn statement_is_current(&self, statement: Option<&str>) -> Result<bool, ContractError> {
+        let Some(statement) = statement else {
+            return Ok(false);
+        };
+        self.connection
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM personal_facts
+                 WHERE status = 'current' AND json_extract(record, '$.statement') = ?1)",
+                params![statement],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(sqlite_error("personal fact statement"))
+    }
+
+    /// Mark these Personal facts retracted, so no reader takes them as
+    /// current; a later upsert of the same fact leaves it retracted. A
+    /// statement a retracted fact made current stays current through the
+    /// earliest of its duplicates that remains. Returns how many were current.
+    pub fn retract_personal_facts(&self, fact_ids: &[String]) -> Result<usize, ContractError> {
+        let transaction = self
+            .connection
+            .unchecked_transaction()
+            .map_err(sqlite_error("retract personal facts"))?;
+        let mut retracted = 0;
+        {
+            let mut current = transaction
+                .prepare(
+                    "UPDATE personal_facts SET status='retracted' WHERE fact_id=?1 AND status='current'
+                     RETURNING json_extract(record, '$.statement')",
+                )
+                .map_err(sqlite_error("retract personal facts"))?;
+            let mut duplicate = transaction
+                .prepare(
+                    "UPDATE personal_facts SET status='retracted' WHERE fact_id=?1 AND status='duplicate'",
+                )
+                .map_err(sqlite_error("retract personal facts"))?;
+            let mut statements = Vec::new();
+            for fact_id in fact_ids {
+                let mut rows = current
+                    .query(params![fact_id])
+                    .map_err(sqlite_error("retract personal fact"))?;
+                while let Some(row) = rows.next().map_err(sqlite_error("retract personal fact"))? {
+                    retracted += 1;
+                    if let Some(statement) = row
+                        .get::<_, Option<String>>(0)
+                        .map_err(sqlite_error("retract personal fact"))?
+                    {
+                        statements.push(statement);
+                    }
+                }
+                duplicate
+                    .execute(params![fact_id])
+                    .map_err(sqlite_error("retract personal fact"))?;
+            }
+            let mut promote = transaction
+                .prepare(
+                    "UPDATE personal_facts SET status='current' WHERE fact_id = (
+                         SELECT fact_id FROM personal_facts
+                         WHERE status='duplicate' AND json_extract(record, '$.statement') = ?1
+                         ORDER BY created_at, fact_id LIMIT 1)
+                     AND NOT EXISTS (
+                         SELECT 1 FROM personal_facts
+                         WHERE status='current' AND json_extract(record, '$.statement') = ?1)",
+                )
+                .map_err(sqlite_error("retract personal facts"))?;
+            for statement in statements {
+                promote
+                    .execute(params![statement])
+                    .map_err(sqlite_error("promote personal fact"))?;
+            }
+        }
+        transaction
+            .commit()
+            .map_err(sqlite_error("retract personal facts"))?;
+        Ok(retracted)
+    }
+
+    /// Mark `duplicate` each current Personal fact whose statement an
+    /// earlier current fact states. Returns how many it marked.
+    pub fn mark_duplicate_personal_facts(&self) -> Result<usize, ContractError> {
+        self.connection
+            .execute(
+                &format!(
+                    "UPDATE personal_facts SET status='duplicate' WHERE {}",
+                    Self::LATER_CURRENT
+                ),
+                [],
+            )
+            .map_err(sqlite_error("mark duplicate personal facts"))
+    }
+
+    /// How many facts [`Self::mark_duplicate_personal_facts`] would mark.
+    pub fn duplicate_personal_fact_count(&self) -> Result<usize, ContractError> {
+        self.connection
+            .query_row(
+                &format!(
+                    "SELECT count(*) FROM personal_facts WHERE {}",
+                    Self::LATER_CURRENT
+                ),
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count as usize)
+            .map_err(sqlite_error("count duplicate personal facts"))
     }
 
     pub fn personal_facts(&self) -> Result<Vec<Value>, ContractError> {
@@ -1700,6 +1828,43 @@ mod sweep_tests {
     }
 
     #[test]
+    fn retracted_personal_facts_leave_the_current_set_and_stay_out() {
+        let store = PrivateStore::open_memory("core").expect("store");
+        let now = "2026-09-01T00:00:00.000Z";
+        for id in ["fact_a", "fact_b"] {
+            let fact = json!({"fact_id": id, "logical_key": format!("key_{id}")});
+            assert!(store.upsert_personal_fact(&fact, now).expect("upsert"));
+        }
+        let ids = |store: &PrivateStore| -> Vec<String> {
+            store
+                .personal_facts()
+                .expect("facts")
+                .iter()
+                .filter_map(|fact| crate::json::get_str(fact, "fact_id").map(str::to_owned))
+                .collect()
+        };
+        assert_eq!(ids(&store), ["fact_a", "fact_b"]);
+
+        let retracted = store
+            .retract_personal_facts(&["fact_a".to_owned(), "fact_missing".to_owned()])
+            .expect("retract");
+        assert_eq!(retracted, 1);
+        assert_eq!(ids(&store), ["fact_b"]);
+
+        // Ingesting the same fact again does not bring it back, and a second
+        // retraction finds nothing current.
+        let again = json!({"fact_id": "fact_a", "logical_key": "key_fact_a"});
+        assert!(!store.upsert_personal_fact(&again, now).expect("upsert"));
+        assert_eq!(ids(&store), ["fact_b"]);
+        assert_eq!(
+            store
+                .retract_personal_facts(&["fact_a".to_owned()])
+                .expect("retract"),
+            0
+        );
+    }
+
+    #[test]
     fn the_query_log_keeps_thirty_days_and_a_report_reads_a_window() {
         let store = PrivateStore::open_memory("core").expect("store");
         for index in 0..5 {
@@ -1873,5 +2038,151 @@ mod cohort_tests {
             )
             .expect("quarantine");
         assert_eq!(store.quarantine_count("CLOCK_SKEW").expect("count"), 2);
+    }
+}
+
+#[cfg(test)]
+mod personal_fact_tests {
+    use super::*;
+
+    fn fact(atom: &str, statement: &str) -> Value {
+        json!({
+            "schema": "kinbase-personal-fact/1",
+            "fact_id": format!("fact_{atom}"),
+            "logical_key": format!("logical_{atom}"),
+            "atom_id": atom,
+            "statement": statement,
+            "status": "current"
+        })
+    }
+
+    #[test]
+    fn a_statement_already_current_is_not_added_again() {
+        let store = PrivateStore::open_memory("core").expect("store");
+        let now = "2026-12-12T00:00:00.000Z";
+        let statement = "The revoked-identity test then failed.";
+        assert!(
+            store
+                .upsert_personal_fact(&fact("atom_a", statement), now)
+                .expect("a")
+        );
+        assert!(
+            !store
+                .upsert_personal_fact(&fact("atom_b", statement), now)
+                .expect("b")
+        );
+        assert!(
+            store
+                .upsert_personal_fact(&fact("atom_c", "The expired-token test then failed."), now)
+                .expect("c")
+        );
+        assert_eq!(store.personal_facts().expect("facts").len(), 2);
+        let duplicates: i64 = store
+            .connection
+            .query_row(
+                "SELECT count(*) FROM personal_facts WHERE status = 'duplicate'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(duplicates, 1);
+    }
+
+    #[test]
+    fn a_retracted_statement_can_become_current_again() {
+        let store = PrivateStore::open_memory("core").expect("store");
+        let now = "2026-12-12T00:00:00.000Z";
+        let statement = "The revoked-identity test then failed.";
+        store
+            .upsert_personal_fact(&fact("atom_a", statement), now)
+            .expect("a");
+        store
+            .connection
+            .execute(
+                "UPDATE personal_facts SET status = 'retracted' WHERE fact_id = 'fact_atom_a'",
+                [],
+            )
+            .expect("retract");
+        assert!(
+            store
+                .upsert_personal_fact(&fact("atom_b", statement), now)
+                .expect("b")
+        );
+        assert_eq!(store.personal_facts().expect("facts").len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod duplicate_fact_tests {
+    use super::*;
+
+    fn fact(atom: &str, statement: &str) -> Value {
+        json!({
+            "fact_id": format!("fact_{atom}"),
+            "logical_key": format!("logical_{atom}"),
+            "statement": statement,
+            "status": "current"
+        })
+    }
+
+    fn insert_current(store: &PrivateStore, atom: &str, statement: &str, at: &str) {
+        store
+            .connection
+            .execute(
+                "INSERT INTO personal_facts(fact_id, logical_key, record, created_at, status) VALUES (?1, ?2, ?3, ?4, 'current')",
+                params![
+                    format!("fact_{atom}"),
+                    format!("logical_{atom}"),
+                    canonical_record(&fact(atom, statement)).expect("record"),
+                    at
+                ],
+            )
+            .expect("insert");
+    }
+
+    fn current(store: &PrivateStore) -> Vec<String> {
+        store
+            .personal_facts()
+            .expect("facts")
+            .iter()
+            .map(|fact| fact["fact_id"].as_str().expect("id").to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn later_repeats_of_a_current_statement_become_duplicates() {
+        let store = PrivateStore::open_memory("core").expect("store");
+        insert_current(&store, "b", "S", "2026-12-02T00:00:00.000Z");
+        insert_current(&store, "a", "S", "2026-12-01T00:00:00.000Z");
+        insert_current(&store, "c", "S", "2026-12-03T00:00:00.000Z");
+        insert_current(&store, "d", "T", "2026-12-03T00:00:00.000Z");
+        assert_eq!(store.duplicate_personal_fact_count().expect("count"), 2);
+        assert_eq!(store.mark_duplicate_personal_facts().expect("mark"), 2);
+        assert_eq!(current(&store), vec!["fact_a", "fact_d"]);
+        assert_eq!(store.duplicate_personal_fact_count().expect("count"), 0);
+    }
+
+    #[test]
+    fn retracting_the_current_fact_promotes_a_remaining_duplicate() {
+        let store = PrivateStore::open_memory("core").expect("store");
+        let now = "2026-12-01T00:00:00.000Z";
+        store.upsert_personal_fact(&fact("a", "S"), now).expect("a");
+        store
+            .upsert_personal_fact(&fact("b", "S"), "2026-12-02T00:00:00.000Z")
+            .expect("b");
+        store
+            .upsert_personal_fact(&fact("c", "S"), "2026-12-03T00:00:00.000Z")
+            .expect("c");
+        assert_eq!(current(&store), vec!["fact_a"]);
+        // Retracting the current fact and one duplicate leaves the other.
+        let retracted = store
+            .retract_personal_facts(&["fact_a".to_owned(), "fact_b".to_owned()])
+            .expect("retract");
+        assert_eq!(retracted, 1);
+        assert_eq!(current(&store), vec!["fact_c"]);
+        store
+            .retract_personal_facts(&["fact_c".to_owned()])
+            .expect("retract");
+        assert!(current(&store).is_empty());
     }
 }
