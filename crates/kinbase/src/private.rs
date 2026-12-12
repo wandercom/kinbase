@@ -779,6 +779,33 @@ impl PrivateStore {
         Ok(inserted == 1)
     }
 
+    /// Mark these Personal facts retracted, so no reader takes them as
+    /// current; a later upsert of the same fact leaves it retracted. Returns
+    /// how many were current.
+    pub fn retract_personal_facts(&self, fact_ids: &[String]) -> Result<usize, ContractError> {
+        let transaction = self
+            .connection
+            .unchecked_transaction()
+            .map_err(sqlite_error("retract personal facts"))?;
+        let mut retracted = 0;
+        {
+            let mut statement = transaction
+                .prepare(
+                    "UPDATE personal_facts SET status='retracted' WHERE fact_id=?1 AND status='current'",
+                )
+                .map_err(sqlite_error("retract personal facts"))?;
+            for fact_id in fact_ids {
+                retracted += statement
+                    .execute(params![fact_id])
+                    .map_err(sqlite_error("retract personal fact"))?;
+            }
+        }
+        transaction
+            .commit()
+            .map_err(sqlite_error("retract personal facts"))?;
+        Ok(retracted)
+    }
+
     pub fn personal_facts(&self) -> Result<Vec<Value>, ContractError> {
         self.values(
             "SELECT record FROM personal_facts WHERE status='current' ORDER BY created_at, fact_id",
@@ -1695,6 +1722,43 @@ mod sweep_tests {
         assert_eq!(applied["expired_bodies"], 1, "{applied}");
         assert_eq!(
             store.sweep_due(now).expect("preview")["due_candidate_expiries"],
+            0
+        );
+    }
+
+    #[test]
+    fn retracted_personal_facts_leave_the_current_set_and_stay_out() {
+        let store = PrivateStore::open_memory("core").expect("store");
+        let now = "2026-09-01T00:00:00.000Z";
+        for id in ["fact_a", "fact_b"] {
+            let fact = json!({"fact_id": id, "logical_key": format!("key_{id}")});
+            assert!(store.upsert_personal_fact(&fact, now).expect("upsert"));
+        }
+        let ids = |store: &PrivateStore| -> Vec<String> {
+            store
+                .personal_facts()
+                .expect("facts")
+                .iter()
+                .filter_map(|fact| crate::json::get_str(fact, "fact_id").map(str::to_owned))
+                .collect()
+        };
+        assert_eq!(ids(&store), ["fact_a", "fact_b"]);
+
+        let retracted = store
+            .retract_personal_facts(&["fact_a".to_owned(), "fact_missing".to_owned()])
+            .expect("retract");
+        assert_eq!(retracted, 1);
+        assert_eq!(ids(&store), ["fact_b"]);
+
+        // Ingesting the same fact again does not bring it back, and a second
+        // retraction finds nothing current.
+        let again = json!({"fact_id": "fact_a", "logical_key": "key_fact_a"});
+        assert!(!store.upsert_personal_fact(&again, now).expect("upsert"));
+        assert_eq!(ids(&store), ["fact_b"]);
+        assert_eq!(
+            store
+                .retract_personal_facts(&["fact_a".to_owned()])
+                .expect("retract"),
             0
         );
     }
