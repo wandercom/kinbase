@@ -1,8 +1,8 @@
 # Kinbase (technical documentation)
 
-> Kinbase is the Company product of the three-store Kindex system (Personal, Codebase, Company) over one engine and protocol: a store of what a company has decided, and why, that engineers and coding agents read before they change a line. Developed in this repository under the name Kinbase. A Wander project.
+> Kinbase is the Company product of the three-store Kindex system (Personal, Codebase, Company): a store of what a company has decided, and why, that engineers and coding agents read before they change a line. Developed in this repository under the name Kinbase. A Wander project.
 
-Status: specification ratified; proof of concept not yet run; two candidate amendments in review. Until the pre-registered experiment passes, everything here describes intent, not an installable product.
+Status: CLI release v0.1.2 (https://github.com/wandercom/kinbase/releases/tag/v0.1.2); Amendment 003 ratified; brownfield outcome experiment not run.
 
 - Canonical site and pitch: https://kinbase.tools/
 - Proof conditions: https://kinbase.tools/proof/ (also proof.md here)
@@ -15,12 +15,12 @@ Status: specification ratified; proof of concept not yet run; two candidate amen
 ## Specified behavior
 
 - Heterogeneous, provenance-preserving ingestion; idempotent re-ingest; explicit staleness and retraction.
-- Atomization and classification with zero write authority; exact-byte human approval publishes, one destination at a time, with per-destination receipts.
+- Classification has no write authority. Under Amendment 003 (https://github.com/wandercom/kinbase/blob/main/spec/amendment-003-ruling-contract.md), eligible facts are admitted directly as signed, revocable events with independent destination receipts.
 - Physically separate stores; a coding session composes Company and Codebase and never mounts Personal; the shared writer is denied the Personal root by OS policy.
 - Non-clearable taint that hard-blocks registered secrets, credentials, canaries, and forbidden identifiers from every shared candidate.
 - Authority-seeking: unknowns routed to the registered scoped authority; signed, scoped, dated, supersedable answers; revocation reopens dependents as apology Unknowns.
 - Decision-conditional projection with revocation and validity rechecked at every projection.
-- Approval-fatigue bound: at most four shared approval prompts per hour, never three in a row, never an accept-all.
+- A ratified ruling outranks repeated observations. The former shared-write approval cadence is not a ruling-question quota.
 
 ## Proof, summarised
 
