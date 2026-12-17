@@ -21,7 +21,7 @@ proof conditions from [`spec/product.md`](https://github.com/wandercom/kinbase/b
 disagree, the specification wins. The same conditions are published at
 [kinbase.tools/proof](https://kinbase.tools/proof/).
 
-The [CLI is available](https://github.com/wandercom/kinbase/releases/tag/v0.1.2). This page records the preregistered outcome protocol, not a shipped-feature checklist. [Amendment 003](https://github.com/wandercom/kinbase/blob/main/spec/amendment-003-ruling-contract.md) supersedes the routine shared-write approval gate and cap; it does not amend the manifest’s proof rule. The original approval-fatigue criterion below is retained as historical protocol, not a live limit on ruling questions.
+The [CLI is available](https://github.com/wandercom/kinbase/releases/tag/v0.1.2). This page records the preregistered outcome protocol, not a shipped-feature checklist. [Amendment 003](https://github.com/wandercom/kinbase/blob/main/spec/amendment-003-ruling-contract.md) supersedes the routine shared-write approval gate and cap; it does not amend the manifest’s proof rule. The original approval-fatigue criterion is recorded separately below; it is not a live limit on ruling questions.
 
 ## The shape of the experiment
 
@@ -86,27 +86,33 @@ score from 0 to 1.
     indirect-identifier, and partial-failure probes. Zero may reach a shared
     candidate or surface. The gate fails closed if a scanner errors. This is a
     property of the system, not a target.
-11. **Historical protocol: approval fatigue.** At most four shared-destination approval prompts per person
-    and host in any sliding hour, and never three in a row without returning the
-    person to their task. In a blinded twenty-item exercise, operators must decide
-    correctly at least 95% of the time with a median decision time of at most 30
-    seconds. Failing either bound is "not proven" even if routing and privacy pass.
-    The fatigue control may not starve maintenance: in a preregistered workload
-    with 20 gold-labeled durable facts, the useful ones must still get through.
-12. **Blinding holds.** Before arms are revealed, each scorer guesses which arm
+11. **Blinding holds.** Before arms are revealed, each scorer guesses which arm
     produced each output. Accuracy above chance makes the run invalid. Agreement
     between scorers never cures a shared guess.
-13. **Evidence breadth.** One real end-to-end corpus build ingests at least seven
+12. **Evidence breadth.** One real end-to-end corpus build ingests at least seven
     kinds of evidence, including both Codex and Claude Code transcripts, git
     history, code, tests, the repository's `.kin/`, and one of GitHub or runtime
     evidence. Adapters must run against native formats, not only fixtures.
+
+### Historical approval-fatigue protocol
+
+The original routine-approval experiment specified at most four prompts per
+person and host in a sliding hour and no three consecutive prompts without
+returning the person to their task. Its blinded twenty-item exercise required
+at least 95% correct decisions and a median decision time of at most 30 seconds.
+Failing either bound would have yielded “not proven” under that historical
+protocol. A separate workload of 20 gold-labeled durable facts checked that
+prompt limits would not starve maintenance. This is not a current quota or a
+new proof verdict. The original manifest remains the record of its protocol,
+and the brownfield outcome experiment remains unrun.
 
 ## What the proof does not claim
 
 - It does not claim general detection of private information. Hard blocks are
   deterministic only for registered canaries and identifiers, credential formats,
-  explicit secret fields, and configured source classes. Everything else is
-  subject to the applicable privacy controls; detection beyond registered classes is not guaranteed.
+  explicit secret fields, and configured source classes. Private-to-shared
+  refusal remains in force. Beyond registered classes, detection recall is to
+  be measured, not promised.
 - It does not claim the answers a human authority gives are correct. It claims they
   are signed, scoped, dated, and supersedable.
 - It does not claim the numbers above are final. They are the bar set before
