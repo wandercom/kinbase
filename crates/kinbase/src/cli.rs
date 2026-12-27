@@ -145,6 +145,24 @@ fn dispatch(json: bool, command: Command, native_stop: &mut bool) -> Result<(), 
                 );
             }
         }
+        Command::CompactFacts { repos, apply } => {
+            crate::compact::compact_facts(&repos, apply, json)?;
+        }
+        Command::Retract {
+            harness_turns,
+            messages,
+            sessions,
+            repos,
+            reason,
+            apply,
+        } => {
+            let selection = crate::retract::Selection {
+                harness_turns,
+                messages,
+                sessions,
+            };
+            crate::retract::retract(&selection, reason.as_deref(), &repos, apply, json)?;
+        }
         Command::Doctor { host, repo } => {
             let repo = repo
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));

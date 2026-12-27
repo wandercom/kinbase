@@ -1540,3 +1540,522 @@ fn a_hint_pinned_to_another_repository_blocks_certification() {
     // The pin is not rewritten by the conflicting read.
     assert_eq!(status_certificate(&first)["pin_state"], "stable");
 }
+
+#[test]
+fn a_republished_manifest_does_not_retire_an_older_one_listing_a_deleted_event() {
+    let root = TempDir::new().expect("temporary root");
+    let home = root.path().join("home");
+    let config_home = root.path().join("config-home");
+    let kinbase_config = config_home.join("kinbase");
+    let cache_root = root.path().join("company-cache");
+    let personal_root = root.path().join("personal");
+    let repo = root.path().join("repository");
+    fs::create_dir_all(&home).expect("create home");
+    fs::create_dir_all(&kinbase_config).expect("create config directory");
+    fs::create_dir_all(&personal_root).expect("create personal root");
+
+    let root_key = PrivateKey::generate();
+    private_write(
+        &kinbase_config.join("root-public.key"),
+        format!("{}\n", root_key.public().to_hex()).as_bytes(),
+    );
+    private_write(&kinbase_config.join("facts.token"), b"facts-token\n");
+    private_write(
+        &kinbase_config.join("config.toml"),
+        format!(
+            "schema_version = \"1\"\n\n[personal]\ndata_root = {}\n\n[company]\nurl = \"http://127.0.0.1:1\"\nfacts_token_file = {}\nroot_public_key_file = {}\ncache_root = {}\n",
+            quoted(&personal_root),
+            quoted(&kinbase_config.join("facts.token")),
+            quoted(&kinbase_config.join("root-public.key")),
+            quoted(&cache_root)
+        )
+        .as_bytes(),
+    );
+
+    let git = Command::new("git")
+        .args(["init", "--initial-branch=main", &repo.display().to_string()])
+        .output_alone()
+        .expect("run git init");
+    assert!(git.status.success(), "git init failed");
+
+    let repository_uuid = "32323232-89ab-cdef-0123-456789abcdef";
+    let certificate_file = root.path().join("certificate.json");
+    private_write(
+        &certificate_file,
+        &signed_certificate(&root_key, repository_uuid, "2026-09-08T12:00:00.000Z"),
+    );
+    let init = run_init(&home, &config_home, &repo, &certificate_file);
+    assert!(init.status.success(), "repo init failed");
+
+    let company_statement = "The live Company authorizes the packet 19 classifier policy.";
+    let mut company_fact = packet11_project_fact(
+        repository_uuid,
+        "event_company_packet19",
+        "fact_company_packet19",
+        "fact_company_packet19",
+        "decision",
+        company_statement,
+        "the packet 19 policy is unavailable",
+        3000,
+        None,
+    );
+    company_fact.store_kind = "company".to_owned();
+    company_fact.authority_id = "company-steward".to_owned();
+    company_fact.authority_scope = "company:root".to_owned();
+    company_fact.scope = "company:root".to_owned();
+    company_fact.repository_id = None;
+    company_fact
+        .sign(&root_key)
+        .expect("sign packet 19 Company fact");
+    let company_fact = company_fact.document();
+    let unsigned_snapshot = json!({
+        "schema": "kinbase-snapshot/1",
+        "company_id": "company-test",
+        "cursor": "1000",
+        "authority_cursor": "1000",
+        "revocation_cursor": "1000",
+        "client_nonce": "packet19-offline-cache",
+        "issued_at": "2026-09-08T12:00:00.000Z",
+        "revocation_valid_until": "2030-01-01T00:00:00.000Z",
+        "fact_valid_until": "2030-01-01T00:00:00.000Z",
+        "registry": [
+            {"authority_id": "company-steward", "scope": "company:root", "public_key": root_key.public().to_hex(), "status": "active"},
+            {"authority_id": "repository-maintainer", "scope": format!("codebase:{repository_uuid}"), "public_key": root_key.public().to_hex(), "status": "active"}
+        ],
+        "revocations": [],
+        "facts": [company_fact],
+        "unknowns": [],
+        "relaxations": [],
+        "certificates": [],
+        "fact_versions": {}
+    });
+    let signed_snapshot = root_key
+        .sign_document("receipt", &unsigned_snapshot)
+        .expect("sign authority snapshot");
+    let mut cache =
+        kinbase::company::cache::Cache::open(&cache_root).expect("open authority cache");
+    cache
+        .store_snapshot(
+            &signed_snapshot,
+            &root_key.public(),
+            "2026-09-08T12:00:00.000Z",
+        )
+        .expect("store fresh authority snapshot");
+
+    let mut fact = packet11_project_fact(
+        repository_uuid,
+        "event_packet19_company_reference",
+        "fact_packet19_company_reference",
+        "logical_packet19_company_reference",
+        "constraint",
+        "The packet 19 clone policy depends on the Company fact.",
+        "the Company fact is unavailable",
+        7000,
+        None,
+    );
+    fact.company_refs = vec![kinbase::model::CompanyReference {
+        company_id: "company-test".to_owned(),
+        fact_id: "fact_company_packet19".to_owned(),
+        semantic_digest: kinbase::model::semantic_digest(company_statement),
+        digest_alg_version: kinbase::model::DIGEST_ALG_VERSION.to_owned(),
+        authority: "company-steward".to_owned(),
+        valid_from: "2026-09-08T12:00:00.000Z".to_owned(),
+        valid_until: None,
+        company_criticality: "advisory".to_owned(),
+        relation: "applies".to_owned(),
+        fact_version: Some("current".to_owned()),
+    }];
+    fact.sign(&root_key).expect("sign packet 19 fact");
+    let bytes = kinbase::json::canonical_bytes(&fact.document());
+    let digest = kinbase::hash::sha256_bytes(&bytes);
+    let relative = format!("{}/{}/{}.json", &digest[..2], &digest[2..4], &digest[4..]);
+    private_write(&repo.join(".kin/events").join(&relative), &bytes);
+
+    let event_git_path = format!(".kin/events/{relative}");
+    let git = Command::new("git")
+        .current_dir(&repo)
+        .args([
+            "add",
+            ".gitattributes",
+            ".kin/kinbase.toml",
+            event_git_path.as_str(),
+        ])
+        .output_alone()
+        .expect("stage packet 19 corpus");
+    assert!(git.status.success(), "git add failed");
+    let git = Command::new("git")
+        .current_dir(&repo)
+        .env("GIT_AUTHOR_NAME", "packet19")
+        .env("GIT_AUTHOR_EMAIL", "packet19@example.invalid")
+        .env("GIT_COMMITTER_NAME", "packet19")
+        .env("GIT_COMMITTER_EMAIL", "packet19@example.invalid")
+        .args(["commit", "-m", "packet 19 company reference"])
+        .output_alone()
+        .expect("commit packet 19 corpus");
+    assert!(git.status.success(), "git commit failed");
+
+    let rebuild = Command::new(env!("CARGO_BIN_EXE_kinbase"))
+        .current_dir(&repo)
+        .args([
+            "corpus",
+            "rebuild",
+            "--store",
+            "company",
+            "--repo",
+            &repo.display().to_string(),
+            "--as-of",
+            "2026-09-08T12:00:00.000Z",
+            "--json",
+        ])
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env_remove("KINBASE_COMPANY_URL")
+        .output_alone()
+        .expect("run packet 19 corpus rebuild");
+    assert!(
+        rebuild.status.success(),
+        "corpus rebuild failed: {}{}",
+        String::from_utf8_lossy(&rebuild.stdout),
+        String::from_utf8_lossy(&rebuild.stderr)
+    );
+    let rebuild_result: Value =
+        serde_json::from_slice(&rebuild.stdout).expect("corpus rebuild receipt is JSON");
+    // Architecture section 6: `corpus rebuild` recomputes a disposable derived
+    // view and publishes nothing. Publishing the default-branch manifest is
+    // `repo publish-manifest` (and the admission path), which owns that fact.
+    assert!(rebuild_result["manifest_publication"].is_null());
+
+    let publish = Command::new(env!("CARGO_BIN_EXE_kinbase"))
+        .current_dir(&repo)
+        .args([
+            "repo",
+            "publish-manifest",
+            "--repo",
+            &repo.display().to_string(),
+            "--json",
+        ])
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env_remove("KINBASE_COMPANY_URL")
+        .output_alone()
+        .expect("run packet 19 manifest publication");
+    assert!(
+        publish.status.success(),
+        "repo publish-manifest failed: {}{}",
+        String::from_utf8_lossy(&publish.stdout),
+        String::from_utf8_lossy(&publish.stderr)
+    );
+
+    let fsck = Command::new(env!("CARGO_BIN_EXE_kinbase"))
+        .current_dir(&repo)
+        .args([
+            "fsck",
+            "--repo",
+            &repo.display().to_string(),
+            "--full",
+            "--json",
+        ])
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env_remove("KINBASE_COMPANY_URL")
+        .output_alone()
+        .expect("run packet 19 fsck");
+    assert!(
+        fsck.status.success(),
+        "fsck failed: {}{}",
+        String::from_utf8_lossy(&fsck.stdout),
+        String::from_utf8_lossy(&fsck.stderr)
+    );
+    let fsck_result: Value = serde_json::from_slice(&fsck.stdout).expect("fsck receipt is JSON");
+    assert_eq!(fsck_result["status"], "ok");
+    assert!(
+        fsck_result["manifest_problems"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        fsck_result["manifest_comparison"]["classification"],
+        "complete"
+    );
+
+    // Delete the event as `retract --repo --apply` does and commit the
+    // deletion, so the committed tree holds no event. The published manifest
+    // stays in `.kin/manifests` and still lists it.
+    fs::remove_file(repo.join(".kin/events").join(&relative)).expect("delete event");
+    let git = Command::new("git")
+        .current_dir(&repo)
+        .env("GIT_AUTHOR_NAME", "retract")
+        .env("GIT_AUTHOR_EMAIL", "retract@example.invalid")
+        .env("GIT_COMMITTER_NAME", "retract")
+        .env("GIT_COMMITTER_EMAIL", "retract@example.invalid")
+        .args(["commit", "-a", "-m", "retract an event"])
+        .output_alone()
+        .expect("commit deletion");
+    assert!(git.status.success(), "git commit failed");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_kinbase"))
+            .current_dir(&repo)
+            .args(args)
+            .args(["--repo", &repo.display().to_string(), "--json"])
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env_remove("KINBASE_COMPANY_URL")
+            .output_alone()
+            .expect("run kinbase")
+    };
+    let classification = |output: &std::process::Output| -> (Option<i32>, Value, Value) {
+        let result: Value = serde_json::from_slice(&output.stdout).expect("fsck receipt is JSON");
+        (
+            output.status.code(),
+            result["manifest_comparison"]["classification"].clone(),
+            result["manifest_count"].clone(),
+        )
+    };
+    let before = classification(&run(&["fsck", "--full"]));
+    assert_eq!(before, (Some(5), json!("INCOMPLETE"), json!(1)));
+    // Publishing again is refused: the committed tree holds fewer events than
+    // the published observation, and only a signed rollback exception explains
+    // that. Nothing retires the first manifest.
+    let republished = run(&["repo", "publish-manifest"]);
+    let republished: Value = serde_json::from_slice(&republished.stdout).expect("publish JSON");
+    assert_eq!(
+        republished["error"]["code"], "MANIFEST_HEAD_REGRESSION",
+        "{republished}"
+    );
+    let after = classification(&run(&["fsck", "--full"]));
+    assert_eq!(after, (Some(5), json!("INCOMPLETE"), json!(1)));
+}
+
+/// Every file under `root` with its bytes.
+fn tree(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.insert(path.clone(), fs::read(&path).expect("read file"));
+            }
+        }
+    }
+    files
+}
+
+#[test]
+fn retract_refuses_to_delete_an_event_a_published_manifest_lists() {
+    let root = TempDir::new().expect("temporary root");
+    let home = root.path().join("home");
+    let config_home = root.path().join("config-home");
+    let kinbase_config = config_home.join("kinbase");
+    let cache_root = root.path().join("company-cache");
+    let personal_root = root.path().join("personal");
+    let repo = root.path().join("repository");
+    fs::create_dir_all(&home).expect("create home");
+    fs::create_dir_all(&kinbase_config).expect("create config directory");
+    fs::create_dir_all(&personal_root).expect("create personal root");
+    let root_key = PrivateKey::generate();
+    private_write(
+        &kinbase_config.join("root-public.key"),
+        format!("{}\n", root_key.public().to_hex()).as_bytes(),
+    );
+    private_write(&kinbase_config.join("facts.token"), b"facts-token\n");
+    private_write(
+        &kinbase_config.join("config.toml"),
+        format!(
+            "schema_version = \"1\"\n\n[personal]\ndata_root = {}\n\n[company]\nurl = \"http://127.0.0.1:1\"\nfacts_token_file = {}\nroot_public_key_file = {}\ncache_root = {}\n",
+            quoted(&personal_root),
+            quoted(&kinbase_config.join("facts.token")),
+            quoted(&kinbase_config.join("root-public.key")),
+            quoted(&cache_root)
+        )
+        .as_bytes(),
+    );
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "retract")
+            .env("GIT_AUTHOR_EMAIL", "retract@example.invalid")
+            .env("GIT_COMMITTER_NAME", "retract")
+            .env("GIT_COMMITTER_EMAIL", "retract@example.invalid")
+            .output_alone()
+            .expect("run git");
+        assert!(output.status.success(), "git {args:?} failed");
+    };
+    fs::create_dir_all(&repo).expect("create repository");
+    git(&["init", "-q", "--initial-branch=main"]);
+    let repository_uuid = "43434343-89ab-cdef-0123-456789abcdef";
+    let certificate_file = root.path().join("certificate.json");
+    private_write(
+        &certificate_file,
+        &signed_certificate(&root_key, repository_uuid, "2026-09-08T12:00:00.000Z"),
+    );
+    assert!(
+        run_init(&home, &config_home, &repo, &certificate_file)
+            .status
+            .success(),
+        "repo init failed"
+    );
+    let snapshot = root_key
+        .sign_document(
+            "receipt",
+            &json!({
+                "schema": "kinbase-snapshot/1",
+                "company_id": "company-test",
+                "cursor": "1000",
+                "authority_cursor": "1000",
+                "revocation_cursor": "1000",
+                "client_nonce": "retract-offline-cache",
+                "issued_at": "2026-09-08T12:00:00.000Z",
+                "revocation_valid_until": "2030-01-01T00:00:00.000Z",
+                "fact_valid_until": "2030-01-01T00:00:00.000Z",
+                "registry": [
+                    {"authority_id": "repository-maintainer", "scope": format!("codebase:{repository_uuid}"), "public_key": root_key.public().to_hex(), "status": "active"}
+                ],
+                "revocations": [], "facts": [], "unknowns": [], "relaxations": [],
+                "certificates": [], "fact_versions": {}
+            }),
+        )
+        .expect("sign snapshot");
+    kinbase::company::cache::Cache::open(&cache_root)
+        .expect("open authority cache")
+        .store_snapshot(&snapshot, &root_key.public(), "2026-09-08T12:00:00.000Z")
+        .expect("store snapshot");
+
+    let mut fact = packet11_project_fact(
+        repository_uuid,
+        "event_retract_listed",
+        "fact_retract_listed",
+        "logical_retract_listed",
+        "constraint",
+        "A background task finished.",
+        "the task is unknown",
+        7000,
+        None,
+    );
+    fact.sign(&root_key).expect("sign fact");
+    let bytes = kinbase::json::canonical_bytes(&fact.document());
+    let digest = kinbase::hash::sha256_bytes(&bytes);
+    let relative = format!("{}/{}/{}.json", &digest[..2], &digest[2..4], &digest[4..]);
+    private_write(&repo.join(".kin/events").join(&relative), &bytes);
+    private_write(
+        &repo
+            .join(".kin/local/receipts")
+            .join(repository_uuid)
+            .join(format!("{digest}.json")),
+        b"{}",
+    );
+    git(&["add", ".gitattributes", ".kin/kinbase.toml", ".kin/events"]);
+    git(&["commit", "-q", "-m", "one event"]);
+
+    // The ledgers trace that event to a task notification.
+    for (ledger, record) in [
+        (
+            "observations.jsonl",
+            json!({"observation_id": "obs_1", "native_id": "m1", "source_identity": "session:s1"}),
+        ),
+        (
+            "atoms.jsonl",
+            json!({"observation_id": "obs_1", "atom_id": "atom_1",
+                   "statement": "<task-notification> <task-id>a1</task-id> <result>A background task finished.</result>"}),
+        ),
+        (
+            "candidates.jsonl",
+            json!({"candidate_id": "cand_1", "session_id": "s1", "message_id": "m1"}),
+        ),
+        (
+            "proposal-decisions.jsonl",
+            json!({"candidate_id": "cand_1", "destination": format!("codebase:{repository_uuid}"),
+                   "event_id": "event_retract_listed"}),
+        ),
+    ] {
+        private_write(
+            &personal_root.join(ledger),
+            format!("{record}\n").as_bytes(),
+        );
+    }
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_kinbase"))
+            .current_dir(&repo)
+            .args(args)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("XDG_STATE_HOME", home.join(".state"))
+            .env_remove("KINBASE_COMPANY_URL")
+            .output_alone()
+            .expect("run kinbase")
+    };
+    let read = |output: &std::process::Output| -> Value {
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).expect("JSON")
+    };
+    let path = repo.display().to_string();
+    read(&run(&[
+        "repo",
+        "publish-manifest",
+        "--repo",
+        &path,
+        "--json",
+    ]));
+    let fsck = || {
+        let result = read(&run(&["fsck", "--repo", &path, "--full", "--json"]));
+        assert_eq!(result["status"], "ok", "{result}");
+        assert_eq!(result["manifest_problems"], json!([]), "{result}");
+        assert_eq!(
+            result["manifest_comparison"]["classification"], "complete",
+            "{result}"
+        );
+    };
+    fsck();
+
+    // A dry run says an apply would be refused, and by which manifest.
+    let retract = ["retract", "--harness-turns", "--repo", &path, "--json"];
+    let planned = read(&run(&retract));
+    let codebase = &planned["codebases"][0];
+    assert_eq!(codebase["events_present"], 1, "{planned}");
+    assert_eq!(codebase["apply_refused"], true, "{planned}");
+    let listing = codebase["manifests_listing_retracted_events"]
+        .as_array()
+        .expect("listing");
+    assert_eq!(listing.len(), 1, "{planned}");
+
+    let shared = tree(&repo.join(".kin"));
+    let personal = tree(&personal_root);
+    let mut apply = retract.to_vec();
+    apply.push("--apply");
+    let refused = run(&apply);
+    assert_eq!(refused.status.code(), Some(4), "the apply was not refused");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(said.contains("MANIFEST_HEAD_REGRESSION"), "{said}");
+    assert!(said.contains(listing[0].as_str().expect("path")), "{said}");
+    // Events, receipts, manifests and ledgers are byte for byte what they were.
+    assert_eq!(tree(&repo.join(".kin")), shared);
+    assert_eq!(tree(&personal_root), personal);
+    fsck();
+
+    // Without the repository the Personal side is withdrawn; its event stays,
+    // and naming the repository later is still refused.
+    let applied = read(&run(&["retract", "--harness-turns", "--apply", "--json"]));
+    assert_eq!(applied["retractions_recorded"], 1, "{applied}");
+    assert_eq!(tree(&repo.join(".kin")), shared);
+    assert!(
+        !run(&apply).status.success(),
+        "an earlier retraction's event was deleted"
+    );
+    assert_eq!(tree(&repo.join(".kin")), shared);
+    fsck();
+}
