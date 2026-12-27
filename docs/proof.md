@@ -21,7 +21,13 @@ proof conditions from [`spec/product.md`](https://github.com/wandercom/kinbase/b
 disagree, the specification wins. The same conditions are published at
 [kinbase.tools/proof](https://kinbase.tools/proof/).
 
-The [CLI is available](https://github.com/wandercom/kinbase/releases/tag/v0.1.2). This page records the preregistered outcome protocol, not a shipped-feature checklist. [Amendment 003](https://github.com/wandercom/kinbase/blob/main/spec/amendment-003-ruling-contract.md) supersedes the routine shared-write approval gate and cap; it does not amend the manifest’s proof rule. The original approval-fatigue criterion is recorded separately below; it is not a live limit on ruling questions.
+The [CLI is available][cli]. This page records the preregistered outcome
+protocol, not a shipped-feature checklist. [Amendment 003][rulings] supersedes
+the routine shared-write approval gate and cap; it does not amend the
+manifest's proof rule.
+
+[cli]: https://github.com/wandercom/kinbase/releases/tag/v0.1.2
+[rulings]: https://github.com/wandercom/kinbase/blob/main/spec/amendment-003-ruling-contract.md
 
 ## The shape of the experiment
 
@@ -51,8 +57,8 @@ before any outcome is seen.
 
 ## What "proven" requires
 
-Over the eligible measurement tasks, all of the following. Quality is a composite
-score from 0 to 1.
+A proof verdict would require all of the following on the eligible measurement
+tasks. Quality is a composite score from 0 to 1.
 
 1. **The ceiling is real.** The `oracle-spec` arm scores at least 0.90. If a fully
    informed spec cannot reach 0.90 on these tasks, the task set is not diagnostic
@@ -94,14 +100,14 @@ score from 0 to 1.
     history, code, tests, the repository's `.kin/`, and one of GitHub or runtime
     evidence. Adapters must run against native formats, not only fixtures.
 
-### Historical approval-fatigue protocol
+## Historical approval-fatigue protocol (not a current product gate)
 
 The original routine-approval experiment specified at most four prompts per
 person and host in a sliding hour and no three consecutive prompts without
 returning the person to their task. Its blinded twenty-item exercise required
 at least 95% correct decisions and a median decision time of at most 30 seconds.
-Failing either bound would have yielded “not proven” under that historical
-protocol. A separate workload of 20 gold-labeled durable facts checked that
+Those bounds belonged to that historical protocol; no verdict was recorded.
+A separate workload of 20 gold-labeled durable facts checked that
 prompt limits would not starve maintenance. This is not a current quota or a
 new proof verdict. The original manifest remains the record of its protocol,
 and the brownfield outcome experiment remains unrun.

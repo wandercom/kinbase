@@ -1,9 +1,13 @@
 # Kinbase overview
 
-Status: [v0.1.2 CLI release](https://github.com/wandercom/kinbase/releases/tag/v0.1.2); brownfield outcome experiment has not run. A Wander project. The pitch and the
-proof condition live at [kinbase.tools](https://kinbase.tools); this document is the
-technical summary, and the [specification](https://github.com/wandercom/kinbase/blob/main/spec/README.md) is the authority for
-every claim in it.
+Status: [v0.1.2 CLI release][cli]; the brownfield outcome experiment has not
+run. A Wander project. The pitch and proof condition live at
+[kinbase.tools](https://kinbase.tools); this is the technical summary. The
+[specification][spec] is the authority for its claims.
+
+[cli]: https://github.com/wandercom/kinbase/releases/tag/v0.1.2
+[spec]: https://github.com/wandercom/kinbase/blob/main/spec/README.md
+[rulings]: https://github.com/wandercom/kinbase/blob/main/spec/amendment-003-ruling-contract.md
 
 ## What it is
 
@@ -17,7 +21,8 @@ Kinbase is the Company product of a three-store Kindex system:
 
 A coding session composes company and codebase. It never mounts personal. The three
 stores have separate roots; the shared writer process is denied the personal root by
-OS policy before it starts, and the projection layer checks again. Kindex and Kinbase interoperate; they are separately released tools.
+OS policy before it starts, and the projection layer checks again. Kindex and
+Kinbase interoperate; they are separately released tools.
 
 ## What it is specified to do
 
@@ -29,9 +34,9 @@ OS policy before it starts, and the projection layer checks again. Kindex and Ki
 - **Atomize and classify.** One source item may yield zero or more minimal atoms
   (decision, constraint, observation, question, rationale), each with scope,
   confidence, provenance, taint, and proposed destinations. The classifier has no
-  write authority. Under [Amendment 003](https://github.com/wandercom/kinbase/blob/main/spec/amendment-003-ruling-contract.md), eligible facts
-  are admitted directly as signed, revocable events, with independent destination
-  receipts and no cross-store transaction.
+  write authority. Under [Amendment 003][rulings], eligible facts are admitted
+  directly as signed, revocable events, with independent destination receipts
+  and no cross-store transaction.
 - **Keep taint non-clearable.** Secrets, credentials, configured canaries, and
   forbidden identifiers are hard-blocked from every shared candidate, even when a
   model paraphrases them. Private-to-shared refusal remains in force. Detection
@@ -63,7 +68,8 @@ OS policy before it starts, and the projection layer checks again. Kindex and Ki
 
 The proof is a blinded brownfield experiment with eleven arms on the same commits,
 scored against a fully informed spec-fed arm. The conditions are listed in plain
-words in [proof.md](proof.md). Implementation and release are separate from evidence of improved outcomes.
+words in [proof.md](proof.md). Implementation and release are separate from
+evidence of improved outcomes.
 
 ## Names
 

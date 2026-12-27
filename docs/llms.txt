@@ -17,7 +17,10 @@ Status: CLI release v0.1.2 (https://github.com/wandercom/kinbase/releases/tag/v0
 - Heterogeneous, provenance-preserving ingestion; idempotent re-ingest; explicit staleness and retraction.
 - Classification has no write authority. Under Amendment 003 (https://github.com/wandercom/kinbase/blob/main/spec/amendment-003-ruling-contract.md), eligible facts are admitted directly as signed, revocable events with independent destination receipts.
 - Physically separate stores; a coding session composes Company and Codebase and never mounts Personal; the shared writer is denied the Personal root by OS policy.
-- Non-clearable taint that hard-blocks registered secrets, credentials, canaries, and forbidden identifiers from every shared candidate.
+- Non-clearable taint hard-blocks registered secrets, credentials, canaries,
+  and forbidden identifiers from every shared candidate. Private-to-shared
+  refusal remains in force. Beyond registered classes, recall is measured,
+  not promised.
 - Authority-seeking: unknowns routed to the registered scoped authority; signed, scoped, dated, supersedable answers; revocation reopens dependents as apology Unknowns.
 - Decision-conditional projection with revocation and validity rechecked at every projection.
 - A ratified ruling outranks repeated observations. The former shared-write approval cadence is not a ruling-question quota.
