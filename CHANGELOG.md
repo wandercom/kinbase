@@ -45,6 +45,15 @@ Notable changes to Kinbase. Dates are UTC.
 
 ### Fixed
 
+- A session start delivers trusted facts again when a repository has many open
+  questions. Questions were placed first and could take all 32 slots, so a
+  repository with 32 or more of them delivered no fact at all. Questions,
+  Codebase facts and Company facts each keep an equal share now, and a share
+  that isn't used goes to the others. A fact brings the open Unknowns on its
+  key with it, or is withheld when they don't fit. Facts are offered
+  constraints first, then decisions, then rationale, then the rest, newest
+  first, instead of in fact id order. A `question` atom is offered as an
+  Unknown with its text, as in a projection, and no longer as a fact.
 - A user turn the host's harness wrote is no longer recorded as the person's
   prompt. Claude Code delivers background-task notifications, subagent and
   peer hand-backs (with or without their `<agent-message>` envelope),
