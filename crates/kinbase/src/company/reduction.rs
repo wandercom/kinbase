@@ -33,8 +33,9 @@ pub(crate) fn company_reducer_input(
 ) -> Result<ReducerInput, ContractError> {
     let mut admitted = Vec::new();
     let mut tombstones = Vec::new();
-    for (cursor, payload, verification) in db.events_of_kind("fact-event")? {
-        let Ok(event) = FactEvent::from_value(&payload) else {
+    let rows = db.events_of_kind("fact-event")?;
+    for (index, (cursor, payload, verification)) in rows.iter().enumerate() {
+        let Ok(event) = FactEvent::from_value(payload) else {
             continue;
         };
         let verification = match verification.as_str() {
@@ -46,12 +47,20 @@ pub(crate) fn company_reducer_input(
         };
         if let Some(action) = crate::model::action_of(&event) {
             if matches!(action, "misextraction" | "never_true" | "support_withdrawn") {
-                let targets = lifecycle_targets(db, &event);
-                let (authorized, _) = lifecycle_authorized(trust_state, &event, action, &targets);
-                for target in event.parents.iter().chain(event.supersedes.iter()) {
+                let targets = resolve_targets(&rows[..index], &event);
+                // A withdrawal can name a fact or an event. The reducer indexes
+                // tombstones by event ID only. Check each resolved scope so one
+                // authorized target never confers authority over another.
+                for target in &targets {
+                    let (authorized, _) = lifecycle_authorized(
+                        trust_state,
+                        &event,
+                        action,
+                        std::slice::from_ref(target),
+                    );
                     tombstones.push(crate::reducer::Tombstone {
                         kind: action.to_owned(),
-                        target_event_id: target.clone(),
+                        target_event_id: target.0.clone(),
                         signer_authorized: verification == Verification::Verified && authorized,
                         reason_code: event.statement.clone(),
                         tombstone_id: event.event_id.clone(),
@@ -100,28 +109,46 @@ pub(crate) fn lifecycle_targets(
     db: &CompanyDb,
     event: &FactEvent,
 ) -> Vec<(String, String, String)> {
-    let named: Vec<&String> = event
+    resolve_targets(&db.events_of_kind("fact-event").unwrap_or_default(), event)
+}
+
+/// Resolve against the log at admission. A later alias must never move an
+/// existing withdrawal onto another fact. For each name, prefer an explicit
+/// event ID and use a fact ID only when no such event exists.
+fn resolve_targets(
+    prior: &[(i64, Value, String)],
+    event: &FactEvent,
+) -> Vec<(String, String, String)> {
+    use crate::json::get_str;
+    use std::collections::BTreeSet;
+    let named: BTreeSet<_> = event
         .parents
         .iter()
-        .chain(event.supersedes.iter())
+        .chain(&event.supersedes)
+        .map(String::as_str)
         .collect();
     if named.is_empty() {
         return Vec::new();
     }
+    let exact: BTreeSet<_> = prior
+        .iter()
+        .filter_map(|(_, payload, _)| get_str(payload, "event_id"))
+        .filter(|id| named.contains(id))
+        .collect();
     let mut targets = Vec::new();
-    for (_, payload, _) in db.events_of_kind("fact-event").unwrap_or_default() {
-        let event_id = crate::json::get_str(&payload, "event_id").unwrap_or_default();
-        let fact_id = crate::json::get_str(&payload, "fact_id").unwrap_or_default();
-        if named
-            .iter()
-            .any(|id| id.as_str() == event_id || id.as_str() == fact_id)
-        {
+    for (_, payload, _) in prior {
+        let Some(id) = get_str(payload, "event_id") else {
+            continue;
+        };
+        let by_fact = get_str(payload, "fact_id")
+            .is_some_and(|alias| named.contains(alias) && !exact.contains(alias));
+        if exact.contains(id) || by_fact {
             targets.push((
-                event_id.to_owned(),
-                crate::json::get_str(&payload, "logical_key")
+                id.to_owned(),
+                get_str(payload, "logical_key")
                     .unwrap_or_default()
                     .to_owned(),
-                crate::json::get_str(&payload, "authority_scope")
+                get_str(payload, "authority_scope")
                     .unwrap_or_default()
                     .to_owned(),
             ));
@@ -159,12 +186,13 @@ pub(crate) fn lifecycle_authorized(
 }
 
 /// Lifecycle admissions derived from the admitted log, before any reader's
-/// scope filter. Each one resolves its targets against the whole log, so the
-/// view cache builds them once per change of the log, not once per read.
+/// scope filter. Resolve each action against its preceding rows, in the same
+/// order as reduction, once per change of the log.
 pub(crate) fn lifecycle_event_rows(db: &CompanyDb, trust_state: &TrustState) -> Vec<Value> {
     let mut rows = Vec::new();
-    for (cursor, payload, verification) in db.events_of_kind("fact-event").unwrap_or_default() {
-        let Ok(event) = FactEvent::from_value(&payload) else {
+    let rows_in_order = db.events_of_kind("fact-event").unwrap_or_default();
+    for (index, (cursor, payload, verification)) in rows_in_order.iter().enumerate() {
+        let Ok(event) = FactEvent::from_value(payload) else {
             continue;
         };
         let Some(action) = crate::model::action_of(&event) else {
@@ -173,7 +201,7 @@ pub(crate) fn lifecycle_event_rows(db: &CompanyDb, trust_state: &TrustState) -> 
         if !matches!(action, "misextraction" | "never_true" | "support_withdrawn") {
             continue;
         }
-        let targets = lifecycle_targets(db, &event);
+        let targets = resolve_targets(&rows_in_order[..index], &event);
         let (authorized, target_scope) =
             lifecycle_authorized(trust_state, &event, action, &targets);
         let accepted = verification == "verified" && authorized;

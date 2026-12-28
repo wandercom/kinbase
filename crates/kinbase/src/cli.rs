@@ -103,6 +103,26 @@ fn dispatch(json: bool, command: Command, native_stop: &mut bool) -> Result<(), 
         Command::Company(CompanyCommand::Serve { config }) => {
             crate::company::serve(&config, json).map_err(internal)?;
         }
+        Command::Company(CompanyCommand::ReadView {
+            database,
+            company_id,
+            root_sha256,
+            authority_scope,
+        }) => {
+            let view = crate::company::read_view::read(
+                &database,
+                &company_id,
+                &root_sha256,
+                &authority_scope,
+            )?;
+            // The generic human renderer summarizes arrays by count. Preserve
+            // the scoped IDs and statements for human callers as well.
+            if json {
+                crate::output::emit(&view, true);
+            } else {
+                crate::output::emit(&view["facts"], false);
+            }
+        }
         Command::Company(CompanyCommand::Usage {
             config,
             since,

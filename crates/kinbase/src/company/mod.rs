@@ -6,6 +6,7 @@
 pub mod cache;
 pub mod client;
 pub mod db;
+pub mod read_view;
 pub mod reduction;
 pub mod server;
 pub mod trust;

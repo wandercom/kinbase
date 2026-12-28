@@ -123,6 +123,19 @@ pub enum CompanyCommand {
         #[arg(long)]
         config: PathBuf,
     },
+    /// Read current, trusted statements for one authority scope from a private Company backup.
+    ReadView {
+        /// Absolute path to an independently authenticated SQLite backup.
+        #[arg(long)]
+        database: PathBuf,
+        #[arg(long)]
+        company_id: String,
+        /// Lowercase SHA-256 of the root public key's canonical hex text, without a newline.
+        #[arg(long)]
+        root_sha256: String,
+        #[arg(long)]
+        authority_scope: String,
+    },
     /// Summarize who has used the Company service, how, and how much:
     /// totals and breakdowns by principal, client, action and time window.
     Usage {
