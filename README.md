@@ -11,7 +11,8 @@ Kinbase is the company-memory member of a three-product Kindex system. Its site 
 [Kindex](https://kindex.tools) is the individual and codebase index and ships today.
 Kinbase is the corpus above it: a company's engineering direction, architecture,
 standards, ownership, and history, held by named authorities and composed into every
-coding session. Same engine, same protocol, physically separate stores.
+coding session. Kinbase and Kindex interoperate, but are separately released tools.
+Their stores have separate roots.
 
 A coding agent dropped into an unfamiliar repository lacks the constraints and
 rationale a long-tenured engineer carries. Kinbase captures that context from
@@ -27,11 +28,17 @@ leakage, and materially improves independently judged brownfield implementation
 quality to within the preregistered fully-informed `oracle-spec` margin—the valid
 operational test of the founder's greenfield-quality goal.
 
-Current status: **exact-byte specification ratified; isolated Coder and Tester
-dispatch in progress; the concept remains unproven**. Amendment 003
-([`spec/amendment-003-ruling-contract.md`](spec/amendment-003-ruling-contract.md),
-rulings rather than per-byte approvals) is ratified and bound in the manifest. Two
-candidate amendments are in review and are not authority until ratified:
+**Release:** [Kinbase v0.1.2](https://github.com/wandercom/kinbase/releases/tag/v0.1.2)
+has CLI binaries for Apple silicon macOS and x86-64 Linux. This is not a claim of
+production readiness or a verified gain on brownfield tasks.
+
+**Current authority:** [Amendment 003](spec/amendment-003-ruling-contract.md) is
+ratified and bound in the manifest. Eligible facts enter as signed, revocable events
+without routine human approval. Unresolved conflicts without in-scope authority
+stay open for the decision owner. A ratified ruling outranks repeated observations.
+The former shared-write approval cadence is not a quota for ruling questions.
+
+Two candidate amendments are in review and are not authority until ratified:
 
 - [`spec/amendment-001-rust-vast.md`](spec/amendment-001-rust-vast.md) — Rust
   implementation and the self-hosted GLM-5.3 Coder;
@@ -62,9 +69,9 @@ to them and never duplicates them.
 
 ## Status
 
-The frozen black-box acceptance suite passes in full: **371 nodes, 0 failures**, run
-2026-09-09 against product `f7696c5` and instrument `f571517`. Every product gate is
-green — V-1 through V-10, nonfunctional, and evidence.
+The historical black-box acceptance run reported **371 nodes, 0 failures** on
+2026-09-09 against product `f7696c5` and instrument `f571517`. Its product gates
+passed for those revisions.
 
 The brownfield outcome experiment has **not** run. The terminal verdict is therefore not
 `PROVEN`. A green suite is necessary and insufficient: it shows the system does what the
@@ -73,9 +80,8 @@ experiment does not meet its outcome threshold, the concept is not proven.
 
 Start with
 [`evidence/factory-run/validator-verdict-2026-09-09.md`](evidence/factory-run/validator-verdict-2026-09-09.md).
-It states what this run proves, what it does not, which gates the instrument itself
-fails, and where the independence between the building and certifying seats is real and
-where it is not.
+It records evidence for those revisions, not a fresh result for the current
+release or Amendment 003.
 
 ## Personal recall through Kindex (test-only build feature)
 
@@ -98,10 +104,10 @@ returns enters a shared store, a projection or a hook.
 
 **Kindex version.** This needs a Kindex with `kin ingest conversations` (with
 `expires`, `retracted` and `--limit 0`), `kin digest` and `kin ask --as-of` /
-`--context-file` / `-` (the question on standard input). No Kindex release has them yet: they are in
-[wandercom/kindex#73](https://github.com/wandercom/kindex/pull/73), which must
-merge first. Until a release ships them, install Kindex from that branch, point
-`kindex_executable` at its `kin`, and pin it with `shasum -a 256 "$(command -v kin)"`;
+`--context-file` / `-` (the question on standard input). The commands from
+[Kindex #73](https://github.com/wandercom/kindex/pull/73) are included in
+[Kindex v0.54.2](https://github.com/wandercom/kindex/releases/tag/v0.54.2). Point
+`kindex_executable` at `kin` and pin it with `shasum -a 256 "$(command -v kin)"`;
 a Kindex upgrade changes the digest, and Kinbase refuses a `kin` that no longer
 matches its pin.
 
