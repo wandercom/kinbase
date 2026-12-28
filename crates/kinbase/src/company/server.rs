@@ -977,6 +977,16 @@ fn lifecycle_admissions(
         }
         rows.push(row);
     }
+    // The action scope permits seeing the decision, but does not confer
+    // access to a different target's identity or logical key.
+    for row in &mut rows {
+        if crate::json::get_str(row, "target_scope").is_some_and(|scope| !readable.contains(scope))
+        {
+            row["target_event_ids"] = json!([]);
+            row["logical_key"] = Value::Null;
+            row["target_scope"] = Value::Null;
+        }
+    }
     rows
 }
 
@@ -1508,6 +1518,9 @@ fn admit_fact(
                     ),
                     "Ask the registered authority for the fact's exact scope (or the Company steward) to sign the withdrawal; an approver may only issue a misextraction notice.",
                 );
+                let denied = targets
+                    .iter()
+                    .find(|(_, _, scope)| target_scope.as_deref() == Some(scope.as_str()));
                 let _ = db.audit(
                     "lifecycle-refusal",
                     &json!({
@@ -1515,8 +1528,8 @@ fn admit_fact(
                         "event_id": event.event_id,
                         "authority_id": event.authority_id,
                         "authority_scope": event.authority_scope,
-                        "logical_key": targets.first().map(|(_, key, _)| key.clone()).unwrap_or_else(|| event.logical_key.clone()),
-                        "target_event_ids": targets.iter().map(|(id, _, _)| id.clone()).collect::<Vec<_>>(),
+                        "logical_key": denied.map(|(_, key, _)| key.clone()).unwrap_or_else(|| event.logical_key.clone()),
+                        "target_event_ids": denied.iter().map(|(id, _, _)| id.clone()).collect::<Vec<_>>(),
                         "target_scope": target_scope,
                         "refusal_code": "AUTHORITY_WRONG_SCOPE",
                         "asserted_at": event.asserted_at,
@@ -4676,6 +4689,71 @@ nonce_retention_seconds = 1300
             }),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn mixed_withdrawal_is_refused_regardless_of_the_first_scope() {
+        for reverse in [false, true] {
+            let service = service("");
+            let auth = auth(&service, "facts-one");
+            let signer = PrivateKey::generate();
+            let own = "library:primary";
+            let other = "library:secondary";
+            service.db.upsert_registry_entry(
+                &json!({"authority_id":"editor","scope":own,"public_key":signer.public().to_hex(),
+                    "capabilities":["answer"],"status":"active"}),
+                1,
+            ).unwrap();
+            let mut documents = [
+                fact(&signer, "a", "editor", own, "Lunar orchard"),
+                fact(&service.root, "b", "owner", other, "Solar orchard"),
+            ];
+            if reverse {
+                documents.reverse();
+            }
+            for doc in documents {
+                service
+                    .db
+                    .append_event(
+                        doc["event_id"].as_str().unwrap(),
+                        "fact-event",
+                        "fact-event",
+                        &doc,
+                        doc["signer"].as_str().unwrap(),
+                        "verified",
+                        None,
+                    )
+                    .unwrap();
+            }
+            let now = crate::time::now_rfc3339_millis();
+            let trust = trust::load(&service.db, &service.root.public()).unwrap();
+            let mut withdrawal = fact(&signer, "w", "editor", own, "Correction");
+            withdrawal["disposition"] = json!("never_true");
+            withdrawal["parents"] = json!(["evt_a", "fact_b"]);
+            let signed = signer.sign_document("fact-event", &withdrawal).unwrap();
+            let outcome = admit_fact(
+                &service.db,
+                &service.state,
+                &auth,
+                &trust,
+                Some(signed),
+                &now,
+            );
+            assert!(matches!(outcome, Err((403, _))));
+            assert!(service.db.event_cursor("evt_w").unwrap().is_none());
+            for scope in [own, other] {
+                let rows =
+                    lifecycle_admissions(&service.db, &[], &BTreeSet::from([scope.to_owned()]));
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["accepted"], false);
+                assert_eq!(rows[0]["refusal_code"], "AUTHORITY_WRONG_SCOPE");
+                if scope == own {
+                    assert!(!rows[0].to_string().contains("evt_b"));
+                } else {
+                    assert!(rows[0]["target_event_ids"] == json!(["evt_b"]));
+                }
+            }
+        }
     }
 
     #[test]

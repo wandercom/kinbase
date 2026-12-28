@@ -336,6 +336,20 @@ fn one_withdrawal_cannot_borrow_authority_from_the_first_target() {
         &author.sign_document("fact-event", &action).unwrap(),
         "verified",
     );
+    let trust = kinbase::company::trust::load(&db, &steward.public()).unwrap();
+    let now = kinbase::time::now_rfc3339_millis();
+    let cache = kinbase::company::view_cache::ViewCache::default();
+    let snapshot = cache.read(&db, &trust, &now, &now).unwrap();
+    let outcomes = &snapshot.lifecycle_rows;
+    assert_eq!(outcomes.len(), 2);
+    for (scope, target, allowed) in [(SCOPE, "evt_a", true), (other, "evt_b", false)] {
+        let entry = outcomes
+            .iter()
+            .find(|row| row["target_scope"] == scope)
+            .unwrap();
+        assert_eq!(entry["accepted"], allowed);
+        assert!(entry["target_event_ids"] == json!([target]));
+    }
     drop(db);
     assert!(read(&path, COMPANY, &pin, SCOPE).unwrap()["facts"] == json!([]));
     assert!(

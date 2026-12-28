@@ -175,14 +175,21 @@ pub(crate) fn lifecycle_authorized(
     if trust_state.is_steward(&event.signer) {
         return (true, target_scope);
     }
-    let Some(scope) = target_scope.clone() else {
+    if targets.is_empty() {
         return (false, None);
-    };
-    let owns_scope = trust_state
-        .entries_for_key(&event.signer)
-        .iter()
-        .any(|entry| crate::json::get_str(entry, "scope") == Some(scope.as_str()));
-    (owns_scope, target_scope)
+    }
+    // At admission all named scopes must be authorized. For historic events
+    // the reducer and its report call this with a single target at a time.
+    let entries = trust_state.entries_for_key(&event.signer);
+    for (_, _, scope) in targets {
+        if !entries
+            .iter()
+            .any(|entry| crate::json::get_str(entry, "scope") == Some(scope.as_str()))
+        {
+            return (false, Some(scope.clone()));
+        }
+    }
+    (true, target_scope)
 }
 
 /// Lifecycle admissions derived from the admitted log, before any reader's
@@ -202,23 +209,33 @@ pub(crate) fn lifecycle_event_rows(db: &CompanyDb, trust_state: &TrustState) -> 
             continue;
         }
         let targets = resolve_targets(&rows_in_order[..index], &event);
-        let (authorized, target_scope) =
-            lifecycle_authorized(trust_state, &event, action, &targets);
-        let accepted = verification == "verified" && authorized;
-        rows.push(json!({
-            "action": action,
-            "event_id": event.event_id,
-            "cursor": cursor.to_string(),
-            "authority_id": event.authority_id,
-            "authority_scope": event.authority_scope,
-            "logical_key": targets.first().map(|(_, key, _)| key.clone()).unwrap_or_else(|| event.logical_key.clone()),
-            "target_event_ids": targets.iter().map(|(id, _, _)| id.clone()).collect::<Vec<_>>(),
-            "target_scope": target_scope,
-            "accepted": accepted,
-            "refusal_code": if accepted { Value::Null } else { Value::String("AUTHORITY_WRONG_SCOPE".to_owned()) },
-            "asserted_at": event.asserted_at,
-            "reason_code": event.statement
-        }));
+        // Legacy actions may name more than one authority. Report the
+        // decision actually applied to each target, including its logical key.
+        let mut record = |targets: &[(String, String, String)]| {
+            let (authorized, target_scope) =
+                lifecycle_authorized(trust_state, &event, action, targets);
+            let accepted = verification == "verified" && authorized;
+            rows.push(json!({
+                "action": action,
+                "event_id": event.event_id,
+                "cursor": cursor.to_string(),
+                "authority_id": event.authority_id,
+                "authority_scope": event.authority_scope,
+                "logical_key": targets.first().map(|(_, key, _)| key.clone()).unwrap_or_else(|| event.logical_key.clone()),
+                "target_event_ids": targets.iter().map(|(id, _, _)| id.clone()).collect::<Vec<_>>(),
+                "target_scope": target_scope,
+                "accepted": accepted,
+                "refusal_code": if accepted { Value::Null } else { Value::String("AUTHORITY_WRONG_SCOPE".to_owned()) },
+                "asserted_at": event.asserted_at,
+                "reason_code": event.statement
+            }));
+        };
+        if targets.is_empty() {
+            record(&[]);
+        }
+        for target in &targets {
+            record(std::slice::from_ref(target));
+        }
     }
     rows
 }
