@@ -3134,6 +3134,17 @@ fn reserve_nonce(
             }),
         )?;
         journal.complete("nonce_reservation", json!({}))?;
+    } else {
+        // Another process may have bound and completed the reservation after
+        // the first read found none, so the bytes built here were never
+        // bound: commit the bound ones, which are the bytes its event holds.
+        (canonical, event) = bound()?.ok_or_else(|| {
+            ContractError::integrity(
+                "DIGEST_MISMATCH",
+                "the completed nonce reservation binds no readable event bytes",
+                "Preserve the journal and run full fsck; bound bytes are never replaced.",
+            )
+        })?;
     }
     Ok((canonical.into_bytes(), event))
 }
