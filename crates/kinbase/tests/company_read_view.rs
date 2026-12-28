@@ -13,9 +13,13 @@ const COMPANY: &str = "test-company";
 const SCOPE: &str = "company:library";
 
 fn fixture(path: &Path) -> (CompanyDb, PrivateKey, String) {
+    fixture_for(path, COMPANY)
+}
+
+fn fixture_for(path: &Path, company: &str) -> (CompanyDb, PrivateKey, String) {
     let root = PrivateKey::generate();
     let db = CompanyDb::open(path).unwrap();
-    db.set_meta("company_id", COMPANY).unwrap();
+    db.set_meta("company_id", company).unwrap();
     db.set_meta("root_public_key", &root.public().to_hex())
         .unwrap();
     let digest = sha256_text(&root.public().to_hex());
@@ -59,8 +63,12 @@ fn admit(db: &CompanyDb, note: &Value, verification: &str) {
 }
 
 fn register(db: &CompanyDb, key: &PrivateKey, scope: &str) {
+    register_as(db, key, scope, "test-authority");
+}
+
+fn register_as(db: &CompanyDb, key: &PrivateKey, scope: &str, owner: &str) {
     db.upsert_registry_entry(
-        &json!({"authority_id":"test-authority","scope":scope,
+        &json!({"authority_id":owner,"scope":scope,
             "public_key":key.public().to_hex(), "capabilities":["answer"], "status":"active"}),
         1,
     )
@@ -131,6 +139,98 @@ fn cli_returns_only_the_current_verified_scope_without_provenance_or_keys() {
         "facts":[{"id":"evt_a","statement":"Lunar orchard"}]})
     );
     assert!(before == fs::read(&path).unwrap());
+}
+
+#[test]
+fn one_cli_reads_two_companies_with_independent_scope_owners() {
+    #[derive(serde::Deserialize)]
+    struct Profile<'a> {
+        company: &'a str,
+        owner: &'a str,
+        scope: &'a str,
+        statement: &'a str,
+    }
+
+    let profiles: [Profile<'_>; 2] = serde_json::from_str(
+        r#"[
+            {"company":"opal-press", "owner":"editor-lark",
+             "scope":"library:books", "statement":"Bind the lunar atlas"},
+            {"company":"tidal-studio", "owner":"curator-elm",
+             "scope":"exhibit:art", "statement":"Frame the solar map"}
+        ]"#,
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let owners = [PrivateKey::generate(), PrivateKey::generate()];
+    let backups: [_; 2] = std::array::from_fn(|i| {
+        let profile = &profiles[i];
+        let path = home.path().join(format!("store-{i}.db"));
+        let (db, root, pin) = fixture_for(&path, profile.company);
+        register_as(&db, &owners[i], profile.scope, profile.owner);
+        let trust = kinbase::company::trust::load(&db, &root.public()).unwrap();
+        assert!(trust.authority_owner_by_scope()[profile.scope] == profile.owner);
+
+        // Reuse the same event, fact and logical IDs in both stores. Even a
+        // recorded verification cannot authorize the other company's signer.
+        for (author, id) in [(i, "shared"), (1 - i, "foreign")] {
+            let signer = &owners[author];
+            let mut claim = note(signer, profile.scope, id, profiles[author].statement, None);
+            claim["company_id"] = json!(profile.company);
+            claim["authority_id"] = json!(profiles[author].owner);
+            let signed = signer.sign_document("fact-event", &claim).unwrap();
+            admit(&db, &signed, "verified");
+        }
+        (path, pin)
+    });
+
+    let binary = env!("CARGO_BIN_EXE_kinbase");
+    for i in [0_usize, 1, 0] {
+        let profile = &profiles[i];
+        let other = &profiles[1 - i];
+        let (path, pin) = &backups[i];
+        let invoke = |company: &str, scope: &str, digest: &str| {
+            Command::new(binary)
+                .env_clear()
+                .env("HOME", home.path())
+                .env("XDG_CONFIG_HOME", home.path().join("config"))
+                .env("XDG_STATE_HOME", home.path().join("state"))
+                .current_dir(home.path())
+                .args(["--json", "company", "read-view", "--database"])
+                .arg(path)
+                .args([
+                    "--company-id",
+                    company,
+                    "--authority-scope",
+                    scope,
+                    "--root-sha256",
+                    digest,
+                ])
+                .output()
+                .unwrap()
+        };
+        for (scope, facts) in [
+            (
+                profile.scope,
+                json!([{"id":"evt_shared","statement":profile.statement}]),
+            ),
+            (other.scope, json!([])),
+        ] {
+            let result = invoke(profile.company, scope, pin);
+            assert!(result.status.success() && result.stderr.is_empty());
+            let view: Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert!(view == json!({"schema":"kinbase-read-view/1","facts":facts}));
+        }
+        for (company, digest) in [(other.company, pin), (profile.company, &backups[1 - i].1)] {
+            let result = invoke(company, profile.scope, digest);
+            assert_eq!(result.status.code(), Some(4));
+            let error: Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert!(error["error"]["code"] == "CONFIG_INVARIANT");
+            for stream in [&result.stdout, &result.stderr] {
+                let text = String::from_utf8_lossy(stream);
+                assert!(profiles.iter().all(|p| !text.contains(p.statement)));
+            }
+        }
+    }
 }
 
 #[test]
