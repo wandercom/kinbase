@@ -296,6 +296,28 @@ against the published release; the Linux requirement was inspected statically,
 not by running the Linux binary. Use the existing source build instructions
 for a development checkout.
 
+## Project a private Company backup
+
+An operator who already holds a Company backup can inspect its current
+trusted statements for one exact authority scope. Use an owner-only,
+checkpointed SQLite copy in a private directory. Authenticate the complete
+backup independently and keep it unchanged while reading. Live databases
+with sidecar files are refused.
+
+```sh
+kinbase --json company read-view --database "$BACKUP_PATH" \
+  --company-id "$COMPANY_ID" --root-sha256 "$ROOT_DIGEST" \
+  --authority-scope "$EXACT_SCOPE"
+```
+
+Use an absolute path. Compute the expected SHA-256 over the canonical hex
+text of the trusted root public key without a trailing newline. That pin
+detects a wrong root. It cannot authenticate the backup or reveal a later
+revocation. The output schema is `kinbase-read-view/1`. Each entry in
+`facts` contains only the event `id` and `statement`. Empty results use
+an empty array. The command creates no reader credentials or network endpoint.
+Anyone with the file can read the underlying store, so keep the file private.
+
 ## Building and running
 
 With Nix flakes enabled:
