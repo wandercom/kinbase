@@ -221,7 +221,8 @@ pub enum SessionCommand {
     AbandonFanout {
         #[arg(long)]
         repo: Option<PathBuf>,
-        /// The Company destination, e.g. `company:<id>`.
+        /// The Company destination, e.g. `company:<id>`, or
+        /// `company-issuer:<id>` for a named Company.
         #[arg(long)]
         destination: String,
         /// Only these candidates (repeatable); default every unfinished one.

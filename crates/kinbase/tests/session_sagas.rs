@@ -636,10 +636,38 @@ fn abandon_fanout_settles_only_the_named_company_destination() {
 }
 
 #[test]
+fn abandon_fanout_settles_a_named_companys_fanout() {
+    let world = certified();
+    let stuck = format!("company-issuer:{}", "a".repeat(64));
+    let other = format!("company-issuer:{}", "b".repeat(64));
+    plant_candidates(&world, &[("cand_stuck", &stuck), ("cand_other", &other)]);
+    plant_fanout(&world, "cand_stuck", &stuck, false);
+    plant_fanout(&world, "cand_other", &other, false);
+    let journal = world.repo.join(".kin/local/journal/fanout");
+
+    let report = abandon_report(&abandon_fanout(&world, &stuck, true));
+    assert_eq!(
+        report["fanouts"][0]["candidate_id"], "cand_stuck",
+        "{report}"
+    );
+    assert_eq!(
+        read_marker(journal.join("cand_stuck/receipt.json"))["state"],
+        "refused"
+    );
+    // The other Company's fan-out is untouched.
+    assert!(!journal.join("cand_other/done.json").exists());
+}
+
+#[test]
 fn abandon_fanout_refuses_a_non_company_destination() {
     let world = certified();
-    // `companyfoo` shares the prefix but names no Company scope.
-    for destination in [format!("codebase:{REPOSITORY}"), "companyfoo".to_owned()] {
+    // `companyfoo` shares the prefix but names no Company scope, and neither
+    // does an issuer prefix with no issuer.
+    for destination in [
+        format!("codebase:{REPOSITORY}"),
+        "companyfoo".to_owned(),
+        "company-issuer:".to_owned(),
+    ] {
         let output = abandon_fanout(&world, &destination, true);
         assert!(!output.status.success(), "{destination} was accepted");
         assert!(

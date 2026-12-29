@@ -33,6 +33,21 @@ fn sqlite_error(context: &str) -> impl Fn(rusqlite::Error) -> ContractError + '_
     move |error| ContractError::internal(format!("{context}: {error}"))
 }
 
+pub(crate) fn pin_bindings(
+    connection: &Connection,
+    hint: &str,
+    legacy: &str,
+) -> rusqlite::Result<Vec<(String, String, String)>> {
+    let mut statement = connection.prepare(
+        "SELECT hint, repository_uuid, certificate_digest FROM pins WHERE hint IN (?1, ?2) ORDER BY hint",
+    )?;
+    statement
+        .query_map(params![hint, legacy], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
+        .collect()
+}
+
 const CACHE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
      CREATE TABLE IF NOT EXISTS snapshot(id INTEGER PRIMARY KEY CHECK(id=1), bytes BLOB NOT NULL, digest TEXT NOT NULL, stored_at TEXT NOT NULL);
      CREATE TABLE IF NOT EXISTS pins(hint TEXT PRIMARY KEY, repository_uuid TEXT NOT NULL, certificate_digest TEXT NOT NULL, pinned_at TEXT NOT NULL, cursor TEXT NOT NULL);
@@ -40,6 +55,215 @@ const CACHE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY
      CREATE TABLE IF NOT EXISTS pending_sagas(candidate_id TEXT PRIMARY KEY, record TEXT NOT NULL, updated_at TEXT NOT NULL);";
 
 impl Cache {
+    pub(crate) fn open_for_enrollment(root: &Path) -> Result<Self, ContractError> {
+        let path = root.join(CACHE_FILE);
+        let connection = match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(ContractError::io("read enrollment cache", error)),
+            Ok(_) => {
+                crate::paths::reject_symlink(&path, "Company cache")?;
+                Some(
+                    Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .map_err(sqlite_error("open enrollment cache"))?,
+                )
+            }
+        };
+        Ok(Self {
+            root: root.to_path_buf(),
+            connection,
+            state: CacheState::Cold,
+        })
+    }
+
+    pub(crate) fn enrollment_conflicts(
+        &self,
+        uuid: &str,
+        digest: &str,
+    ) -> Result<bool, ContractError> {
+        let competing_identity = self
+            .enrollment_meta(&format!("certificate_identity_conflict:{uuid}"))
+            .map_err(crate::repository::named_enrollment_error)?;
+        // Older repo init commands recorded "other-uuid:digest" for a
+        // mistaken file. That is not a second certificate claiming this UUID.
+        let conflict = competing_identity.is_some_and(|value| {
+            !value.split_once(':').is_some_and(|(offered, digest)| {
+                offered != uuid
+                    && uuid::Uuid::parse_str(offered).is_ok()
+                    && crate::hash::is_sha256(digest)
+            })
+        });
+        let snapshot_conflict = self
+            .enrollment_meta(&format!("{SNAPSHOT_CLAIM_PREFIX}{uuid}"))
+            .map_err(crate::repository::named_enrollment_error)?
+            .is_some_and(|claim| claim != digest);
+        Ok(conflict
+            || snapshot_conflict
+            || self
+                .certificate_claims(uuid)?
+                .iter()
+                .any(|claim| crate::json::get_str(claim, "digest") != Some(digest)))
+    }
+
+    pub(crate) fn install_enrollment(
+        &self,
+        document: &Value,
+        bytes: &[u8],
+        root: &PublicKey,
+        hint: &str,
+        legacy: &str,
+        now: &str,
+    ) -> Result<Value, ContractError> {
+        self.in_write_transaction("install enrollment", |cache| {
+            cache
+                .check_enrollment_issuer(root, document)
+                .map_err(crate::repository::named_enrollment_error)?;
+            let uuid = crate::json::get_str(document, "repository_uuid").unwrap_or_default();
+            let digest = crate::json::digest(document);
+            if cache.enrollment_conflicts(uuid, &digest)?
+                || matches!(
+                    cache.pin_origin(hint, legacy, uuid, &digest, "0", now)?,
+                    PinOutcome::Conflict { .. }
+                )
+            {
+                return Err(crate::repository::named_enrollment_error(
+                    "binding-conflict",
+                ));
+            }
+            // The pin and index share the writer transaction. Install the
+            // file only after every binding conflict has been checked.
+            cache.install_certificate(document, bytes, Some(root), now)
+        })
+    }
+
+    pub(crate) fn check_enrollment_issuer(
+        &self,
+        root: &PublicKey,
+        certificate: &Value,
+    ) -> Result<(), &'static str> {
+        let company_id = crate::json::get_str(certificate, "company_id");
+        let cached_id = self.enrollment_meta("company_id")?;
+        if cached_id.is_some() && cached_id.as_deref() != company_id {
+            return Err("binding-conflict");
+        }
+        let root_hex = root.to_hex();
+        self.check_observed_issuer(&root_hex)?;
+        if let Some(verified) = self.enrollment_meta("enrollment_snapshot_issuer")? {
+            return if verified == root_hex && cached_id.is_some() {
+                Ok(())
+            } else {
+                Err("binding-conflict")
+            };
+        }
+        // Existing snapshots predate the metadata written with named refreshes.
+        let Some(snapshot) = self.snapshot().map_err(|_| "unverifiable")? else {
+            return Ok(());
+        };
+        if PublicKey::verify_document("receipt", &snapshot).as_ref() != Some(root)
+            || crate::json::get_str(&snapshot, "company_id") != company_id
+        {
+            return Err("binding-conflict");
+        }
+        if Self::snapshot_revokes_issuer(&snapshot, &root_hex)? {
+            return Err("issuer-revoked");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_observed_issuer(&self, root: &str) -> Result<(), &'static str> {
+        match self.enrollment_meta("enrollment_issuer_revoked")? {
+            Some(observed) if observed == root => Err("issuer-revoked"),
+            Some(_) => Err("binding-conflict"),
+            None => Ok(()),
+        }
+    }
+
+    fn enrollment_meta(&self, key: &str) -> Result<Option<String>, &'static str> {
+        let connection = self.connection().map_err(|_| "unverifiable")?;
+        connection
+            .query_row("SELECT value FROM meta WHERE key=?1", [key], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(|_| "unverifiable")
+    }
+
+    pub(crate) fn known_enrollment_content_digest(&self, scope: &str) -> Option<String> {
+        // A full refresh seals enrollment metadata for a legacy cache. An
+        // unchanged receipt would leave every hook rechecking that snapshot.
+        self.meta("enrollment_snapshot_issuer")?;
+        self.known_content_digest(scope)
+    }
+
+    fn snapshot_revokes_issuer(snapshot: &Value, root: &str) -> Result<bool, &'static str> {
+        for field in ["revocations", "scope_revocations"] {
+            if let Some(value) = snapshot.get(field) {
+                let revocations = value.as_array().ok_or("unverifiable")?;
+                for revocation in revocations {
+                    let mut revocation: crate::reducer::Revocation =
+                        serde_json::from_value(revocation.clone()).map_err(|_| "unverifiable")?;
+                    revocation.revoked_key = PublicKey::canonical_spelling(&revocation.revoked_key);
+                    if revocation.covers(root, "company:root") {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn store_named_snapshot(
+        &mut self,
+        snapshot: &Value,
+        root: &PublicKey,
+        now: &str,
+        enrollment: &crate::selection::Enrollment,
+    ) -> Result<(), ContractError> {
+        let root_hex = root.to_hex();
+        let refusal = self.in_write_transaction("store enrolled snapshot", |cache| {
+            cache.admit_company_answer(snapshot, root, "snapshot")?;
+            if Self::snapshot_revokes_issuer(snapshot, &root_hex)
+                .map_err(crate::repository::named_enrollment_error)?
+            {
+                cache.set_meta("enrollment_issuer_revoked", &root_hex)?;
+                return Ok(Some("issuer-revoked"));
+            }
+            cache
+                .check_observed_issuer(&root_hex)
+                .map_err(crate::repository::named_enrollment_error)?;
+            if cache
+                .enrollment_conflicts(&enrollment.repository_uuid, &enrollment.certificate_digest)?
+            {
+                return Ok(Some("binding-conflict"));
+            }
+            for certificate in crate::json::get_array(snapshot, "certificates")
+                .into_iter()
+                .flatten()
+            {
+                if crate::json::get_str(certificate, "repository_uuid")
+                    != Some(&enrollment.repository_uuid)
+                {
+                    continue;
+                }
+                let digest = crate::json::digest(&super::db::signed_certificate(certificate));
+                if digest != enrollment.certificate_digest {
+                    cache.set_meta(
+                        &format!("{SNAPSHOT_CLAIM_PREFIX}{}", enrollment.repository_uuid),
+                        &digest,
+                    )?;
+                    return Ok(Some("binding-conflict"));
+                }
+            }
+            cache.write_snapshot(snapshot, root, now)?;
+            cache.set_meta("enrollment_snapshot_issuer", &root_hex)?;
+            Ok(None)
+        })?;
+        if let Some(reason) = refusal {
+            return Err(crate::repository::named_enrollment_error(reason));
+        }
+        self.state = CacheState::Warm;
+        Ok(())
+    }
+
     /// Open the cache for reading. One that does not exist yet is cold, held
     /// in memory, and nothing is created on disk; an existing one opens as
     /// usual.
@@ -183,6 +407,12 @@ impl Cache {
         now: &str,
     ) -> Result<(), ContractError> {
         self.admit_company_answer(snapshot, root, "snapshot")?;
+        self.connection()?
+            .execute(
+                "DELETE FROM meta WHERE key = 'enrollment_snapshot_issuer'",
+                [],
+            )
+            .map_err(sqlite_error("replace verified enrollment snapshot"))?;
         let cursor = crate::json::get_str(snapshot, "cursor")
             .unwrap_or("0")
             .to_owned();
@@ -579,7 +809,8 @@ impl Cache {
         crate::paths::ensure_private_dir(&repository_dir, "Company repository cache")?;
         let path = repository_dir.join("certificate.json");
         let relative = format!("repositories/{uuid}/certificate.json");
-        if path.exists() {
+        let installed = path.exists();
+        if installed {
             let existing_bytes =
                 crate::paths::read_bounded(&path, 64 * 1024, "cached certificate")?;
             let existing_document = crate::json::parse_strict_value(&existing_bytes).map_err(|error| {
@@ -594,7 +825,22 @@ impl Cache {
                 ));
             }
             enforce_certificate_file_mode(&path)?;
-        } else {
+        }
+        let record_index = || -> Result<_, ContractError> {
+            connection
+                .execute(
+                    "INSERT OR IGNORE INTO certificates(repository_uuid, document, digest, installed_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![uuid, crate::json::record_text(document)?, digest, now],
+                )
+                .map_err(sqlite_error("install certificate"))
+        };
+        let transactional = !connection.is_autocommit();
+        if transactional {
+            // Enrollment rolls back its pin and index if the atomic file
+            // write fails. Write the file last so an index error leaves none.
+            record_index()?;
+        }
+        if !installed {
             crate::paths::write_atomic(&path, certificate_bytes, 0o600, true).map_err(|error| {
                 if error.code == "DIGEST_MISMATCH" {
                     ContractError::integrity(
@@ -607,12 +853,9 @@ impl Cache {
                 }
             })?;
         }
-        connection
-            .execute(
-                "INSERT OR IGNORE INTO certificates(repository_uuid, document, digest, installed_at) VALUES (?1, ?2, ?3, ?4)",
-                params![uuid, crate::json::record_text(document)?, digest, now],
-            )
-            .map_err(sqlite_error("install certificate"))?;
+        if !transactional {
+            record_index()?;
+        }
         Ok(json!({
             "repository_uuid": uuid,
             "certificate_digest": digest,
@@ -763,31 +1006,108 @@ impl Cache {
         cursor: &str,
         now: &str,
     ) -> Result<PinOutcome, ContractError> {
-        let connection = self.connection()?;
-        let existing: Option<(String, String)> = connection
-            .query_row(
-                "SELECT repository_uuid, certificate_digest FROM pins WHERE hint=?1",
-                params![hint],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(sqlite_error("pin lookup"))?;
-        match existing {
-            Some((uuid, existing_digest))
-                if uuid == repository_uuid && existing_digest == digest =>
-            {
-                Ok(PinOutcome::Unchanged)
+        self.pin_origin(hint, hint, repository_uuid, digest, cursor, now)
+    }
+
+    pub(crate) fn pin_origin(
+        &self,
+        hint: &str,
+        legacy_hint: &str,
+        repository_uuid: &str,
+        digest: &str,
+        cursor: &str,
+        now: &str,
+    ) -> Result<PinOutcome, ContractError> {
+        self.bind_origin(
+            hint,
+            legacy_hint,
+            repository_uuid,
+            digest,
+            cursor,
+            now,
+            false,
+        )
+    }
+
+    pub(crate) fn carry_origin_pin(
+        &self,
+        hint: &str,
+        legacy_hint: &str,
+        repository_uuid: &str,
+        digest: &str,
+        cursor: &str,
+        now: &str,
+    ) -> Result<PinOutcome, ContractError> {
+        self.bind_origin(
+            hint,
+            legacy_hint,
+            repository_uuid,
+            digest,
+            cursor,
+            now,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_origin(
+        &self,
+        hint: &str,
+        legacy_hint: &str,
+        repository_uuid: &str,
+        digest: &str,
+        cursor: &str,
+        now: &str,
+        require_existing: bool,
+    ) -> Result<PinOutcome, ContractError> {
+        let check_existing = |connection: &Connection| -> Result<_, ContractError> {
+            let existing =
+                pin_bindings(connection, hint, legacy_hint).map_err(sqlite_error("pin lookup"))?;
+            let outcome = existing
+                .iter()
+                .find(|(_, uuid, pinned_digest)| uuid != repository_uuid || pinned_digest != digest)
+                .map(|(_, uuid, digest)| PinOutcome::Conflict {
+                    uuid: uuid.clone(),
+                    digest: digest.clone(),
+                })
+                .or_else(|| {
+                    existing
+                        .iter()
+                        .any(|(key, _, _)| key == hint)
+                        .then_some(PinOutcome::Unchanged)
+                });
+            Ok((outcome, !existing.is_empty()))
+        };
+        // SessionStart usually sees an existing pin. Only a new binding
+        // needs the writer lock, and it is checked again under that lock.
+        if let (Some(outcome), _) = check_existing(self.connection()?)? {
+            return Ok(outcome);
+        }
+        let record_pin = |cache: &Self| {
+            let connection = cache.connection()?;
+            let (outcome, carries_legacy) = check_existing(connection)?;
+            if let Some(outcome) = outcome {
+                return Ok(outcome);
             }
-            Some((uuid, digest)) => Ok(PinOutcome::Conflict { uuid, digest }),
-            None => {
-                connection
-                    .execute(
-                        "INSERT INTO pins(hint, repository_uuid, certificate_digest, pinned_at, cursor) VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![hint, repository_uuid, digest, now, cursor],
-                    )
-                    .map_err(sqlite_error("pin"))?;
-                Ok(PinOutcome::Pinned)
+            if require_existing && !carries_legacy {
+                return Err(crate::repository::named_enrollment_error("pin-required"));
             }
+            connection
+                .execute(
+                    "INSERT INTO pins(hint, repository_uuid, certificate_digest, pinned_at, cursor) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![hint, repository_uuid, digest, now, cursor],
+                )
+                .map_err(sqlite_error("pin"))?;
+            Ok(if carries_legacy {
+                PinOutcome::Unchanged
+            } else {
+                PinOutcome::Pinned
+            })
+        };
+        if self.connection()?.is_autocommit() {
+            self.in_write_transaction("pin origin", record_pin)
+        } else {
+            record_pin(self)
         }
     }
 
@@ -974,7 +1294,7 @@ fn proxy_fact_document(fact: &Value, snapshot_cursor: &str) -> Option<Value> {
     Some(Value::Object(document))
 }
 
-fn validate_certificate(document: &Value) -> Result<(), ContractError> {
+pub(crate) fn validate_certificate(document: &Value) -> Result<(), ContractError> {
     let malformed = |message: &str| {
         ContractError::integrity(
             "DIGEST_MISMATCH",
@@ -1300,6 +1620,136 @@ mod snapshot_guard_tests {
             .collect();
         assert_eq!(digests.len(), 2, "{claims:?}");
         assert!(claims.iter().any(|claim| claim["source"] == "snapshot"));
+    }
+
+    #[test]
+    fn an_enrolled_refresh_records_issuer_revocation_without_caching_the_snapshot() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut cache = Cache::open(dir.path()).expect("cache");
+        let key = PrivateKey::generate();
+        let root = key.public();
+        let now = crate::time::now_rfc3339_millis();
+        let binding = crate::selection::Enrollment {
+            repository_uuid: "repo-1".to_owned(),
+            company_id: "acme".to_owned(),
+            certificate_digest: "fixture".to_owned(),
+        };
+        let revoked = key
+            .sign_document(
+                "receipt",
+                &json!({
+                    "cursor": "6",
+                    "company_id": "acme",
+                    "revocations": [crate::reducer::Revocation::of_key(root.to_hex(), "6".to_owned(), now.clone())],
+                }),
+            )
+            .expect("sign");
+        let error = cache
+            .store_named_snapshot(&revoked, &root, &now, &binding)
+            .expect_err("the issuer was revoked");
+        assert_eq!(error.code, "REPO_UNCERTIFIED");
+        assert_eq!(cache.snapshot().unwrap(), None);
+
+        let cache = Cache::open_for_enrollment(dir.path()).expect("reopen after refusal");
+        assert_eq!(
+            cache.check_observed_issuer(&root.to_hex()),
+            Err("issuer-revoked")
+        );
+    }
+
+    #[test]
+    fn rejected_enrollment_preserves_the_certificate_and_pin_across_reissue() {
+        let dir = tempfile::tempdir().expect("dir");
+        let cache = Cache::open(dir.path()).expect("cache");
+        let key = PrivateKey::generate();
+        let root = key.public();
+        let uuid = uuid::Uuid::new_v4().to_string();
+        let origin = "github.com/acme/repo";
+        let sign = |issued_at: &str| {
+            key.sign_document(
+                "repo-certificate",
+                &json!({
+                    "schema": crate::model::CERTIFICATE_SCHEMA,
+                    "repository_uuid": uuid,
+                    "company_id": "acme",
+                    "issued_at": issued_at,
+                }),
+            )
+            .unwrap()
+        };
+        let now = "2026-12-01T00:00:00.000Z";
+        let original = sign(now);
+        let replacement = sign("2026-12-02T00:00:00.000Z");
+        let install = |document: &Value| {
+            cache.install_enrollment(
+                document,
+                &crate::json::record_bytes(document).unwrap(),
+                &root,
+                origin,
+                origin,
+                now,
+            )
+        };
+        let claim = format!("{SNAPSHOT_CLAIM_PREFIX}{uuid}");
+        let digest = crate::json::digest(&original);
+        cache
+            .set_meta(&claim, &crate::json::digest(&replacement))
+            .unwrap();
+        assert_eq!(install(&original).unwrap_err().code, "REPO_UNCERTIFIED");
+        assert!(cache.certificate(&uuid).unwrap().is_none());
+        assert!(cache.pins().is_empty());
+
+        cache.set_meta(&claim, &digest).unwrap();
+        install(&original).unwrap();
+        assert_eq!(install(&replacement).unwrap_err().code, "REPO_UNCERTIFIED");
+        assert_eq!(cache.certificate(&uuid).unwrap().unwrap().1, digest);
+        assert_eq!(cache.pins().len(), 1);
+        install(&original).unwrap();
+    }
+
+    #[test]
+    fn enrollment_handles_index_failure_and_retries_an_interrupted_install() {
+        let dir = tempfile::tempdir().expect("dir");
+        let cache = Cache::open(dir.path()).expect("cache");
+        let key = PrivateKey::generate();
+        let root = key.public();
+        let uuid = uuid::Uuid::new_v4().to_string();
+        let now = "2026-12-03T00:00:00.000Z";
+        let origin = "github.com/acme/repo";
+        let document = key
+            .sign_document(
+                "repo-certificate",
+                &json!({
+                    "schema": crate::model::CERTIFICATE_SCHEMA,
+                    "repository_uuid": uuid,
+                    "company_id": "acme",
+                    "issued_at": now,
+                }),
+            )
+            .unwrap();
+        let bytes = crate::json::record_bytes(&document).unwrap();
+        let install = || cache.install_enrollment(&document, &bytes, &root, origin, origin, now);
+        let db = cache.connection().unwrap();
+        db.execute_batch("CREATE TEMP TRIGGER refuse_index BEFORE INSERT ON certificates BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;").unwrap();
+        assert!(install().is_err());
+        assert!(cache.certificate(&uuid).unwrap().is_none());
+        assert!(cache.pins().is_empty());
+        db.execute_batch("DROP TRIGGER refuse_index").unwrap();
+
+        // A crash after the file write can leave that file without either
+        // SQLite record. Explicit enrollment must recover the same digest.
+        cache
+            .install_certificate(&document, &bytes, Some(&root), now)
+            .unwrap();
+        db.execute(
+            "DELETE FROM certificates WHERE repository_uuid = ?1",
+            [&uuid],
+        )
+        .unwrap();
+        assert!(cache.pins().is_empty());
+        install().unwrap();
+        assert_eq!(cache.pins().len(), 1);
+        assert_eq!(cache.certificate_claims(&uuid).unwrap().len(), 2);
     }
 }
 
