@@ -8,6 +8,8 @@
 //!   then re-read its own content address, which held nothing, and failed
 //!   with `RUN_INTEGRITY_FAILED` ("re-read committed event: entity not
 //!   found") for a capture that had landed.
+//! - A completed reservation without `event_canonical` must fail with
+//!   `DIGEST_MISMATCH` without committing newly built bytes.
 
 mod support;
 
@@ -15,7 +17,7 @@ use kinbase::crypto::PrivateKey;
 use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use support::SpawnAlone;
@@ -42,9 +44,32 @@ struct Certified {
     root: PathBuf,
     home: PathBuf,
     config_home: PathBuf,
+    state_home: PathBuf,
     personal: PathBuf,
     repo: PathBuf,
     maintainer: PrivateKey,
+}
+
+impl Certified {
+    fn command(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
+        command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").expect("PATH for git"))
+            .env("HOME", &self.home)
+            .env("XDG_CONFIG_HOME", &self.config_home)
+            // Checkpoint can prune expired Core queries in the caller's state.
+            .env("XDG_STATE_HOME", &self.state_home);
+        command
+    }
+
+    fn checkpoint(&self) -> Command {
+        let mut command = self.command(env!("CARGO_BIN_EXE_kinbase"));
+        command
+            .current_dir(&self.repo)
+            .args(["session", "checkpoint", "--json", "sess_raced"]);
+        command
+    }
 }
 
 /// A certified repository whose Codebase destination signs with
@@ -54,6 +79,11 @@ fn certified() -> Certified {
     let root = temp.path().to_path_buf();
     let home = root.join("home");
     let config_home = root.join("config-home");
+    let state_home = root.join("state-home");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state_home)
+        .expect("private state home");
     let config = config_home.join("kinbase");
     let personal = root.join("personal");
     let repo = root.join("repository");
@@ -84,9 +114,20 @@ fn certified() -> Certified {
         )
         .as_bytes(),
     );
-    let git = Command::new("git")
+    let world = Certified {
+        _temp: temp,
+        root,
+        home,
+        config_home,
+        state_home,
+        personal,
+        repo,
+        maintainer,
+    };
+    let git = world
+        .command("git")
         .args(["init", "--initial-branch=main"])
-        .arg(&repo)
+        .arg(&world.repo)
         .output_alone()
         .expect("git init");
     assert!(git.status.success());
@@ -101,20 +142,18 @@ fn certified() -> Certified {
             }),
         )
         .expect("certificate");
-    let certificate_file = root.join("certificate.json");
+    let certificate_file = world.root.join("certificate.json");
     private_write(
         &certificate_file,
         kinbase::json::canonical_text(&certificate).as_bytes(),
     );
-    let init = Command::new(env!("CARGO_BIN_EXE_kinbase"))
-        .current_dir(&repo)
+    let init = world
+        .command(env!("CARGO_BIN_EXE_kinbase"))
+        .current_dir(&world.repo)
         .args(["repo", "init", "--json", "--repo"])
-        .arg(&repo)
+        .arg(&world.repo)
         .arg("--certificate")
         .arg(&certificate_file)
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", &config_home)
-        .env_remove("KINBASE_COMPANY_URL")
         .output_alone()
         .expect("repo init");
     assert!(
@@ -122,15 +161,7 @@ fn certified() -> Certified {
         "{}",
         String::from_utf8_lossy(&init.stderr)
     );
-    Certified {
-        _temp: temp,
-        root,
-        home,
-        config_home,
-        personal,
-        repo,
-        maintainer,
-    }
+    world
 }
 
 /// One journal marker, as `FanoutJournal::write` leaves it.
@@ -176,12 +207,15 @@ impl Drop for Reaped {
 
 fn files_under(root: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    let Ok(entries) = fs::read_dir(root) else {
-        return found;
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return found,
+        Err(error) => panic!("read {}: {error}", root.display()),
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.expect("read artifact directory entry");
         let path = entry.path();
-        if path.is_dir() {
+        if entry.file_type().expect("artifact type").is_dir() {
             found.extend(files_under(&path));
         } else {
             found.push(path);
@@ -191,11 +225,13 @@ fn files_under(root: &Path) -> Vec<PathBuf> {
     found
 }
 
-#[test]
-fn an_admission_commits_the_bytes_another_bound_while_it_built_its_own() {
-    let world = certified();
-    let candidate = "cand_raced";
-    let destination = format!("codebase:{REPOSITORY}");
+/// Write the automatic candidate, keeping its event and reservation in memory
+/// so each test controls which artifacts exist when checkpoint starts.
+fn seed_candidate(
+    world: &Certified,
+    candidate: &str,
+    destination: &str,
+) -> (String, String, Value) {
     let statement = "The retry scheduler caps backoff at 30 seconds.";
     let canonical = kinbase::json::canonical_text(&json!({
         "atom_kind": "constraint",
@@ -259,6 +295,29 @@ fn an_admission_commits_the_bytes_another_bound_while_it_built_its_own() {
         .expect("sign");
     let bound = kinbase::json::record_text(&signed).expect("canonical event");
     let bound_digest = kinbase::hash::sha256_text(&bound);
+    let reservation = marker(
+        candidate,
+        destination,
+        "nonce_reservation",
+        "nonce_reserved",
+        json!({
+            "nonce": Value::Null,
+            "payload_digest": payload_digest,
+            "receipt_id": "receipt_raced",
+            "principal": "principal-a",
+            "event_canonical": bound,
+            "event_digest": bound_digest,
+        }),
+    );
+    (bound, bound_digest, reservation)
+}
+
+#[test]
+fn an_admission_commits_the_bytes_another_bound_while_it_built_its_own() {
+    let world = certified();
+    let candidate = "cand_raced";
+    let destination = format!("codebase:{REPOSITORY}");
+    let (bound, bound_digest, reserved) = seed_candidate(&world, candidate, &destination);
     let relative = kinbase::paths::sharded_relative(&bound_digest).expect("sharded path");
     let event_path = world.repo.join(".kin/events").join(&relative);
     private_write(&event_path, bound.as_bytes());
@@ -285,21 +344,7 @@ fn an_admission_commits_the_bytes_another_bound_while_it_built_its_own() {
     let reservation = world.root.join("reservation.json");
     private_write(
         &reservation,
-        kinbase::json::canonical_text(&marker(
-            candidate,
-            &destination,
-            "nonce_reservation",
-            "nonce_reserved",
-            json!({
-                "nonce": Value::Null,
-                "payload_digest": payload_digest,
-                "receipt_id": "receipt_raced",
-                "principal": "principal-a",
-                "event_canonical": bound,
-                "event_digest": bound_digest,
-            }),
-        ))
-        .as_bytes(),
+        kinbase::json::canonical_text(&reserved).as_bytes(),
     );
     // The reservation is a FIFO until this admission first reads it, so its
     // first read is the moment before the other admission bound its bytes.
@@ -314,12 +359,8 @@ fn an_admission_commits_the_bytes_another_bound_while_it_built_its_own() {
     );
 
     let mut child = Reaped(Some(
-        Command::new(env!("CARGO_BIN_EXE_kinbase"))
-            .current_dir(&world.repo)
-            .args(["session", "checkpoint", "--json", "sess_raced"])
-            .env("HOME", &world.home)
-            .env("XDG_CONFIG_HOME", &world.config_home)
-            .env_remove("KINBASE_COMPANY_URL")
+        world
+            .checkpoint()
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -384,6 +425,11 @@ fn an_admission_commits_the_bytes_another_bound_while_it_built_its_own() {
     );
     // One event, the bound one, and one receipt naming it.
     assert_eq!(
+        fs::read(&event_path).expect("read committed event"),
+        bound.as_bytes(),
+        "the bound event bytes must not be replaced"
+    );
+    assert_eq!(
         files_under(&world.repo.join(".kin/events")),
         vec![event_path],
         "only the bound event is committed"
@@ -407,4 +453,66 @@ fn an_admission_commits_the_bytes_another_bound_while_it_built_its_own() {
         serde_json::from_slice(&fs::read(journal.join("done.json")).expect("done marker"))
             .expect("done JSON");
     assert_eq!(done["journal_state"], "done");
+}
+
+fn assert_no_marker(path: &Path) {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("inspect {}: {error}", path.display()),
+        Ok(_) => panic!("unexpected marker: {}", path.display()),
+    }
+}
+
+fn assert_no_commit(world: &Certified, journal: &Path) {
+    for directory in [".kin/events", ".kin/local/receipts"] {
+        let files = files_under(&world.repo.join(directory));
+        assert!(files.is_empty(), "unexpected {directory} files: {files:?}");
+    }
+    assert_no_marker(&journal.join("done.json"));
+}
+
+#[test]
+fn checkpoint_rejects_a_completed_reservation_without_event_canonical() {
+    let world = certified();
+    let candidate = "cand_unbound";
+    let destination = format!("codebase:{REPOSITORY}");
+    let (_, _, mut reservation) = seed_candidate(&world, candidate, &destination);
+    // Keep a valid digest. Without the bytes it names, checkpoint must refuse
+    // the reservation even if it could build a fresh event for this candidate.
+    reservation
+        .as_object_mut()
+        .expect("reservation object")
+        .remove("event_canonical")
+        .expect("bound event");
+    let journal = world.repo.join(".kin/local/journal/fanout").join(candidate);
+    private_write(
+        &journal.join("nonce_reservation.json"),
+        kinbase::json::canonical_text(&reservation).as_bytes(),
+    );
+    assert_no_marker(&journal.join("event_append_rename.json"));
+    assert_no_commit(&world, &journal);
+
+    let output = world.checkpoint().output_alone().expect("checkpoint");
+    // spec/cli.md assigns exit 5 to DIGEST_MISMATCH. The failure must
+    // identify this candidate, even if other diagnostics mention the code.
+    assert_eq!(
+        output.status.code(),
+        Some(5),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("checkpoint JSON");
+    // This world has a single automatic candidate.
+    assert_eq!(report["admission_failures"], 1, "{report}");
+    let admissions = report["admissions"].as_array().expect("admissions");
+    assert!(
+        admissions.iter().any(|admission| {
+            admission["candidate_id"] == candidate
+                && admission["state"] == "failed"
+                && admission["error"]["code"] == "DIGEST_MISMATCH"
+        }),
+        "missing failed admission with DIGEST_MISMATCH for {candidate}: {report}"
+    );
+    assert_no_commit(&world, &journal);
 }
