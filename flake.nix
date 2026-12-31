@@ -45,6 +45,7 @@
                 ./Cargo.lock
                 ./crates
                 ./docs/amendments.md
+                ./docs/index.html
                 ./docs/overview.md
                 ./docs/repository-url.txt
                 ./tools/doc_links.py
