@@ -1286,6 +1286,72 @@ fn issue(number: i64, updated: &str) -> Value {
     json!({"number": number, "title": format!("Issue {number}"), "body": "Body.", "state": "open", "updatedAt": updated})
 }
 
+// Ignoring MERGED without a legacy flag can leave an approved pull in review.
+#[test]
+fn native_github_states_update_the_original_records_once() {
+    let machine = Machine::new();
+    let repo = machine.repository("native-states", REPO_A);
+    let ingest = || machine.ingest(&repo, "github_export", "sources/github");
+    let export = |date: &str, issue_state: &str, first: &str, second: &str, reviews: Value| {
+        json!({
+            "exported_at": date,
+            "issues": [
+                {"number": 7, "title": "Missing label", "state": issue_state, "updatedAt": date}
+            ],
+            "pullRequests": [
+                {"number": 8, "title": "Add label", "state": first, "updatedAt": date,
+                 "reviews": reviews},
+                {"number": 9, "title": "Remove field", "state": second, "updatedAt": date}
+            ]
+        })
+    };
+    github(
+        &repo,
+        "first.json",
+        &export("2026-09-01T00:00:00Z", "OPEN", "OPEN", "OPEN", json!([])),
+    );
+    let initial = ingest();
+    let identity = initial["source_identity"].as_str().unwrap();
+    let check = |id: &str, state: &str, disposition: &str, merged: Option<bool>| {
+        let raw: String = machine
+            .ledger()
+            .query_row(
+                "SELECT record FROM observations
+                 WHERE source_identity=?1 AND native_id=?2 AND lifecycle='observed'",
+                [identity, id],
+                |row| row.get(0),
+            )
+            .unwrap_or_else(|error| panic!("{id}: {error}"));
+        let record: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(record["disposition"], disposition, "{id}");
+        assert_eq!(record["attributes"]["state"], state, "{id}");
+        if let Some(flag) = merged {
+            assert_eq!(record["attributes"]["merged"], flag, "{id}");
+        }
+    };
+    check("issue:7", "OPEN", "open", None);
+    check("pull:8", "OPEN", "proposed", Some(false));
+    check("pull:9", "OPEN", "proposed", Some(false));
+
+    let latest = export(
+        "2026-09-02T00:00:00Z",
+        "CLOSED",
+        "MERGED",
+        "CLOSED",
+        json!([{"state": "APPROVED"}]),
+    );
+    github(&repo, "second.json", &latest);
+    ingest();
+    check("issue:7", "CLOSED", "closed", None);
+    check("pull:8", "MERGED", "merged", Some(true));
+    check("pull:9", "CLOSED", "rejected", Some(false));
+    assert_eq!(ingest()["changed_dispositions"], json!([]));
+    assert_eq!(
+        fs::read(repo.join("sources/github/second.json")).unwrap(),
+        latest.to_string().as_bytes()
+    );
+}
+
 fn set_mtime(path: &Path, seconds: i64) {
     let output = spawn(
         Command::new("touch")

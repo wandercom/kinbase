@@ -2463,7 +2463,9 @@ fn scan_github_export(source: &Path, repo: &Repository) -> Result<SourceScan, Co
                     .get("state")
                     .and_then(Value::as_str)
                     .unwrap_or("open");
-                let merged = object.get("merged") == Some(&Value::Bool(true));
+                let merged = object.get("merged") == Some(&Value::Bool(true))
+                    || (prefix == "pull" && state == "MERGED");
+                let closed = matches!(state, "closed" | "CLOSED");
                 let reopened = object.get("reopened") == Some(&Value::Bool(true));
                 let reviews: Vec<String> = object
                     .get("reviews")
@@ -2488,7 +2490,7 @@ fn scan_github_export(source: &Path, repo: &Repository) -> Result<SourceScan, Co
                 record.disposition = if prefix == "pull" {
                     if merged {
                         "merged".to_owned()
-                    } else if state == "closed" {
+                    } else if closed {
                         "rejected".to_owned()
                     } else if reviews.iter().any(|r| r == "APPROVED")
                         && reviews.iter().any(|r| r == "CHANGES_REQUESTED")
@@ -2501,7 +2503,7 @@ fn scan_github_export(source: &Path, repo: &Repository) -> Result<SourceScan, Co
                     }
                 } else if reopened {
                     "reopened".to_owned()
-                } else if state == "closed" {
+                } else if closed {
                     "closed".to_owned()
                 } else {
                     "open".to_owned()
