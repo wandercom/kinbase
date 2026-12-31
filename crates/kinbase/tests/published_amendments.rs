@@ -277,6 +277,7 @@ fn overview_links_each_proposal_separately_from_ratified_admission() {
 }
 
 const PAGES: [&str; 2] = [REGISTER, OVERVIEW];
+const INDEX: &str = "docs/index.html";
 const SETTING: &str = "docs/repository-url.txt";
 const TOOL: &str = "tools/doc_links.py";
 
@@ -335,7 +336,7 @@ fn check_destinations([register, overview]: &[String; 2], repo: &str) {
     );
 }
 
-// The real CLI can write both pages. Give it a private root, including a copy
+// The real CLI can write the pages. Give it a private root, including a copy
 // of the entry point so script-relative paths also stay inside the fixture.
 struct Site(PathBuf);
 
@@ -359,8 +360,18 @@ impl Site {
         site
     }
 
+    fn snapshot(&self) -> [Option<String>; 4] {
+        [REGISTER, OVERVIEW, INDEX, SETTING].map(|name| {
+            let path = self.0.join(name);
+            path.try_exists()
+                .unwrap()
+                .then(|| fs::read_to_string(path).unwrap())
+        })
+    }
+
+    #[track_caller]
     fn run(&self, args: &[&str], success: bool) {
-        let before = pages(&self.0);
+        let before = self.snapshot();
         let result = Command::new("python3")
             .current_dir(&self.0)
             .env_clear()
@@ -386,7 +397,7 @@ impl Site {
             );
         }
         if !success || args.contains(&"--check") {
-            assert_eq!(pages(&self.0), before, "{TOOL} {args:?} changed the pages");
+            assert_eq!(self.snapshot(), before, "{TOOL} {args:?} changed site inputs");
         }
     }
 }
@@ -397,6 +408,40 @@ impl Drop for Site {
     }
 }
 
+fn mirror(repo: &str) -> &'static str {
+    const MIRROR: &str = "https://mirror.invalid/studio/handbook";
+    match repo {
+        MIRROR => "https://archive.invalid/team/manual",
+        _ => MIRROR,
+    }
+}
+
+fn refresh_markdown(site: &Site, repo: &str, alternate: &str) -> [String; 2] {
+    let published = pages(&site.0);
+    fs::write(site.0.join(SETTING), alternate).unwrap();
+    site.run(&["--check"], false);
+    site.run(&[], true);
+
+    // #104 D4 permits only managed destinations to move. In particular, neither
+    // release/proof prose nor unrelated absolute and relative links may change.
+    let mut count = 0;
+    let expected = published.map(|mut page| {
+        for route in [SPEC, REVIEWS, RELEASE] {
+            let original = format!("{repo}{route}");
+            count += page.matches(&original).count();
+            page = page.replace(&original, &format!("{alternate}{route}"));
+        }
+        page
+    });
+    assert_eq!(count, 15, "expected all managed Markdown links");
+    let refreshed = pages(&site.0);
+    for (actual, wanted) in refreshed.iter().zip(&expected) {
+        assert_eq!(published_content(actual), published_content(wanted));
+    }
+    site.run(&["--check"], true);
+    refreshed
+}
+
 #[test]
 fn repository_setting_controls_all_published_links_offline() {
     let published = pages(&root());
@@ -404,30 +449,11 @@ fn repository_setting_controls_all_published_links_offline() {
     let repo = setting.trim().trim_end_matches('/');
     check_destinations(&published, repo);
 
+    // A two-page site must still work without an HTML index.
     let site = Site::new();
     let config = site.0.join(SETTING);
-    const MIRROR: &str = "https://mirror.invalid/studio/handbook";
-    let alternate = match repo {
-        MIRROR => "https://archive.invalid/team/manual",
-        _ => MIRROR,
-    };
-    fs::write(&config, alternate).unwrap();
-    site.run(&["--check"], false);
-    site.run(&[], true);
-
-    // D3 permits only managed destinations to move. In particular, neither
-    // release/proof prose nor unrelated absolute and relative links may change.
-    let expected = published.map(|mut page| {
-        for route in [SPEC, REVIEWS, RELEASE] {
-            page = page.replace(&format!("{repo}{route}"), &format!("{alternate}{route}"));
-        }
-        page
-    });
-    let refreshed = pages(&site.0);
-    for (actual, wanted) in refreshed.iter().zip(&expected) {
-        assert_eq!(published_content(actual), published_content(wanted));
-    }
-    site.run(&["--check"], true);
+    let alternate = mirror(repo);
+    let refreshed = refresh_markdown(&site, repo, alternate);
 
     // Checking only the first spec link misses an independently stale review
     // directory or release. Hold every other destination current.
@@ -453,4 +479,64 @@ fn repository_setting_controls_all_published_links_offline() {
         fs::write(&config, invalid).unwrap();
         site.run(&[], false);
     }
+}
+
+#[test]
+fn mirror_refresh_and_check_cover_each_published_index_link() {
+    let setting = fs::read_to_string(root().join(SETTING)).unwrap();
+    let repo = setting.trim().trim_end_matches('/');
+    let alternate = mirror(repo);
+    let site = Site::new();
+    let index = site.0.join(INDEX);
+    let published = fs::read_to_string(root().join(INDEX)).unwrap();
+    fs::write(&index, &published).unwrap();
+
+    // #104 D4: identify the two public anchors independently of the CLI.
+    // Preserve the rest of the HTML byte for byte, including other hrefs.
+    let changes = [("Source", ""), ("Specification", "/tree/main/spec")].map(|(name, route)| {
+        let old = format!("href=\"{repo}{route}\"");
+        assert!(
+            published
+                .split("<a ")
+                .skip(1)
+                .filter_map(|anchor| anchor.split_once('>'))
+                .any(|(attrs, text)| attrs.contains(&old) && text.trim_start().starts_with(name)),
+            "{name} should point to {repo}{route}"
+        );
+        (old, format!("href=\"{alternate}{route}\""))
+    });
+    let mut expected = published;
+    for (old, new) in &changes {
+        expected = expected.replacen(old, new, 1);
+    }
+    refresh_markdown(&site, repo, alternate);
+    assert_eq!(
+        fs::read_to_string(&index).unwrap(),
+        expected,
+        "only Source and Specification hrefs should move to {alternate}"
+    );
+    let refreshed = site.snapshot();
+    site.run(&[], true);
+    assert_eq!(site.snapshot(), refreshed, "second refresh changed the site");
+
+    // #104 D5: each stale href alone must fail a read-only check.
+    for (old, new) in &changes {
+        let stale = expected.replacen(new, old, 1);
+        assert_ne!(stale, expected, "missing mirror destination {new}");
+        fs::write(&index, stale).unwrap();
+        site.run(&["--check"], false);
+    }
+
+    // A missing Specification href must block even the Markdown writes.
+    let config = site.0.join(SETTING);
+    let (_, spec_href) = &changes[1];
+    fs::write(&index, expected.replacen(spec_href, "", 1)).unwrap();
+    site.run(&["--check"], false);
+    fs::write(&config, repo).unwrap();
+    site.run(&[], false);
+
+    fs::write(&index, expected).unwrap();
+    fs::write(&config, "http://mirror.invalid/team/manual").unwrap();
+    site.run(&["--check"], false);
+    site.run(&[], false);
 }
