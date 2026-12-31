@@ -5,11 +5,16 @@ run. A Wander project. The pitch and proof condition live at
 [kinbase.tools](https://kinbase.tools); this is the technical summary. The
 [specification][spec] is the authority for its claims.
 
-[cli]: https://github.com/wandercom/kinbase/releases/tag/v0.1.2
-[spec]: https://github.com/wandercom/kinbase/blob/main/spec/README.md
-[rulings]: https://github.com/wandercom/kinbase/blob/main/spec/amendment-003-ruling-contract.md
-[no-hidden-truth]: https://github.com/wandercom/kinbase/blob/main/spec/amendment-009-no-hidden-truth.md
-[grok-build]: https://github.com/wandercom/kinbase/blob/main/spec/amendment-009-grok-build-host.md
+<!-- Edit docs/repository-url.txt and run python3 tools/doc_links.py from the repository root. -->
+<!-- BEGIN repository links -->
+
+[cli]: <https://github.com/wandercom/kinbase/releases/tag/v0.1.2>
+[spec]: <https://github.com/wandercom/kinbase/blob/main/spec/README.md>
+[rulings]: <https://github.com/wandercom/kinbase/blob/main/spec/amendment-003-ruling-contract.md>
+[no-hidden-truth]: <https://github.com/wandercom/kinbase/blob/main/spec/amendment-009-no-hidden-truth.md>
+[grok-build]: <https://github.com/wandercom/kinbase/blob/main/spec/amendment-009-grok-build-host.md>
+
+<!-- END repository links -->
 
 ## What it is
 

@@ -30,6 +30,9 @@
             cargo = rustToolchain;
             rustc = rustToolchain;
           };
+          amendments = pkgs.lib.filterAttrs
+            (name: type: type == "regular" && builtins.match "amendment-.*[.]md" name != null)
+            (builtins.readDir ./spec);
         in
         {
           default = rustPlatform.buildRustPackage {
@@ -37,10 +40,18 @@
             version = workspace.version;
             src = pkgs.lib.fileset.toSource {
               root = ./.;
-              fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./crates ];
+              fileset = pkgs.lib.fileset.unions ([
+                ./Cargo.toml
+                ./Cargo.lock
+                ./crates
+                ./docs/amendments.md
+                ./docs/overview.md
+                ./docs/repository-url.txt
+                ./tools/doc_links.py
+              ] ++ pkgs.lib.mapAttrsToList (name: _: ./spec + "/${name}") amendments);
             };
             cargoLock.lockFile = ./Cargo.lock;
-            nativeCheckInputs = [ pkgs.git ];
+            nativeCheckInputs = [ pkgs.git pkgs.python3 ];
           };
         });
 
@@ -50,7 +61,7 @@
         in
         {
           default = pkgs.mkShell {
-            packages = [ pkgs.git (rustToolchainFor pkgs).default ];
+            packages = [ pkgs.git pkgs.python3 (rustToolchainFor pkgs).default ];
           };
         });
     };

@@ -12,6 +12,9 @@ Status vocabulary: `candidate` (under review, no dispatch), `ratified` (approved
 exact digest for one run generation), `proven` (earned only by the independent
 oracle and the terminal experiment, never a synonym for implemented).
 
+<!-- Edit docs/repository-url.txt and run python3 tools/doc_links.py from the repository root. -->
+<!-- BEGIN repository links -->
+
 | Amendment | Subject | Status | Digest |
 |---|---|---|---|
 | [001](https://github.com/wandercom/kinbase/blob/main/spec/amendment-001-rust-vast.md) | Rust implementation; self-hosted GLM-5.3 Coder against a pinned Vast/vLLM processor; custody, egress, recovery, checkpoint, and cost controls; tightened P-5/P-10 and V-5/V-10 falsifiers. | candidate | see the amendment header |
@@ -23,6 +26,10 @@ oracle and the terminal experiment, never a synonym for implemented).
 | [008](https://github.com/wandercom/kinbase/blob/main/spec/amendment-008-abandon-fanout.md) | Let the admitting principal settle unfinished fan-outs to one Company destination as refused and stop recovery retries with `session abandon-fanout`. | candidate | see the amendment |
 | [009 (Grok Build)](https://github.com/wandercom/kinbase/blob/main/spec/amendment-009-grok-build-host.md) | Add Grok Build as a lifecycle host with its own hook configuration, prompt attribution, and startup context delivered on the first tool call. | candidate | see the amendment |
 | [009 (no hidden truth)](https://github.com/wandercom/kinbase/blob/main/spec/amendment-009-no-hidden-truth.md) | Nothing Kinbase says hints at what it holds back: what people say comes back marked as said, every answer is worked out only from what the reader may read, and a dispute goes to a named authority. | candidate | see the amendment |
+
+[amendment-reviews]: <https://github.com/wandercom/kinbase/tree/main/evidence/reviews/>
+
+<!-- END repository links -->
 
 ## Amendment 002 in brief
 
@@ -58,7 +65,7 @@ capability issuance bound, twenty-session and two-generation instruments, and a
 512-atom automatic-withhold ceiling.
 
 Review artifacts for revisions 1 and 2 (Simulacrum and Advocate) are in
-[`evidence/reviews/`](https://github.com/wandercom/kinbase/tree/main/evidence/reviews/).
+[`evidence/reviews/`][amendment-reviews].
 
 ## Candidate Amendment 009 (no hidden truth) in brief
 
