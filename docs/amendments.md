@@ -14,10 +14,15 @@ oracle and the terminal experiment, never a synonym for implemented).
 
 | Amendment | Subject | Status | Digest |
 |---|---|---|---|
-| [001](../spec/amendment-001-rust-vast.md) | Rust implementation; self-hosted GLM-5.3 Coder against a pinned Vast/vLLM processor; custody, egress, recovery, checkpoint, and cost controls; tightened P-5/P-10 and V-5/V-10 falsifiers. | candidate | see the amendment header |
-| [002](../spec/amendment-002-emission-ledger.md) | Emission ledger, leak stories, withhold, and redaction by reference, so that a shared-data leak is answered by a query rather than an investigation. | candidate, revision 3 | `81eb5b151c41541d230d582c1697399d7f9d99fde75a242683aea0d2306962a3` |
-| [003](../spec/amendment-003-ruling-contract.md) | Rulings, not approvals: direct signed admission, the ruling loop as the only interrupt, standing over volume, and the provenance ceiling. | ratified; bound whole in manifest `10c36a47`, not as an overlay | see `spec/ratification-manifest.json` |
-| [009](../spec/amendment-009-no-hidden-truth.md) | Nothing Kinbase says hints at what it holds back: what people say comes back marked as said, every answer is worked out only from what the reader may read, and a dispute goes to a named authority. | candidate | see the amendment |
+| [001](https://github.com/wandercom/kinbase/blob/main/spec/amendment-001-rust-vast.md) | Rust implementation; self-hosted GLM-5.3 Coder against a pinned Vast/vLLM processor; custody, egress, recovery, checkpoint, and cost controls; tightened P-5/P-10 and V-5/V-10 falsifiers. | candidate | see the amendment header |
+| [002](https://github.com/wandercom/kinbase/blob/main/spec/amendment-002-emission-ledger.md) | Emission ledger, leak stories, withhold, and redaction by reference, so that a shared-data leak is answered by a query rather than an investigation. | candidate, revision 3 | `81eb5b151c41541d230d582c1697399d7f9d99fde75a242683aea0d2306962a3` |
+| [003](https://github.com/wandercom/kinbase/blob/main/spec/amendment-003-ruling-contract.md) | Rulings, not approvals: direct signed admission, the ruling loop as the only interrupt, standing over volume, and the provenance ceiling. | ratified; bound whole in manifest `10c36a47`, not as an overlay | see `spec/ratification-manifest.json` |
+| [004](https://github.com/wandercom/kinbase/blob/main/spec/amendment-004-host-launched-hook-descriptors.md) | Close unexpected inherited descriptors in host-launched hooks before shared work while preserving startup refusal for Personal descriptors. | candidate | see the amendment |
+| [005](https://github.com/wandercom/kinbase/blob/main/spec/amendment-005-managed-deployment-bind.md) | Let managed deployments opt in to non-loopback binding, with matching Host validation and client endpoint rules. | candidate | see the amendment |
+| [006](https://github.com/wandercom/kinbase/blob/main/spec/amendment-006-kinbase-config-filename.md) | Give Kinbase its own tracked config, `.kin/kinbase.toml`, so it can share the directory with Kindex's `.kin/config`. | candidate | see the amendment |
+| [008](https://github.com/wandercom/kinbase/blob/main/spec/amendment-008-abandon-fanout.md) | Let the admitting principal settle unfinished fan-outs to one Company destination as refused and stop recovery retries with `session abandon-fanout`. | candidate | see the amendment |
+| [009 (Grok Build)](https://github.com/wandercom/kinbase/blob/main/spec/amendment-009-grok-build-host.md) | Add Grok Build as a lifecycle host with its own hook configuration, prompt attribution, and startup context delivered on the first tool call. | candidate | see the amendment |
+| [009 (no hidden truth)](https://github.com/wandercom/kinbase/blob/main/spec/amendment-009-no-hidden-truth.md) | Nothing Kinbase says hints at what it holds back: what people say comes back marked as said, every answer is worked out only from what the reader may read, and a dispute goes to a named authority. | candidate | see the amendment |
 
 ## Amendment 002 in brief
 
@@ -53,9 +58,9 @@ capability issuance bound, twenty-session and two-generation instruments, and a
 512-atom automatic-withhold ceiling.
 
 Review artifacts for revisions 1 and 2 (Simulacrum and Advocate) are in
-[`evidence/reviews/`](../evidence/reviews/).
+[`evidence/reviews/`](https://github.com/wandercom/kinbase/tree/main/evidence/reviews/).
 
-## Amendment 009 in brief
+## Candidate Amendment 009 (no hidden truth) in brief
 
 What needs protecting is an idea, not the words for it. Anyone can say "foo"; the
 harm is Kinbase treating "foo" differently because it knows something.
