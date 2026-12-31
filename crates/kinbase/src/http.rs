@@ -496,17 +496,25 @@ fn connect_within(
     addresses: &[SocketAddr],
     budget: Duration,
 ) -> Result<TcpStream, std::io::ErrorKind> {
-    let deadline = Instant::now() + budget;
+    connect_within_by(addresses, budget, Instant::now, TcpStream::connect_timeout)
+}
+
+fn connect_within_by<T>(
+    addresses: &[SocketAddr],
+    budget: Duration,
+    mut now: impl FnMut() -> Instant,
+    mut connect: impl FnMut(&SocketAddr, Duration) -> std::io::Result<T>,
+) -> Result<T, std::io::ErrorKind> {
+    let deadline = now() + budget;
     let mut refusal = std::io::ErrorKind::TimedOut;
     for address in addresses {
-        // connect_timeout rejects a zero duration, and a budget already spent
-        // is the same answer as one that runs out mid-connect.
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        // connect_timeout rejects a zero duration.
+        let remaining = deadline.saturating_duration_since(now());
         if remaining.is_zero() {
             break;
         }
-        match TcpStream::connect_timeout(address, remaining) {
-            Ok(stream) => return Ok(stream),
+        match connect(address, remaining) {
+            Ok(connection) => return Ok(connection),
             Err(error) => refusal = error.kind(),
         }
     }
@@ -517,8 +525,20 @@ fn connect_within(
 /// connection within the probe budget? Nothing is sent; the socket closes
 /// at once.
 pub fn probe_connect(host: &str, port: u16) -> Result<(), ContractError> {
-    let addresses = resolve_within(host, port, RESOLVE_BUDGET)?;
-    connect_within(&addresses, PROBE_BUDGET)
+    probe_connect_by(
+        |budget| resolve_within(host, port, budget),
+        Instant::now,
+        TcpStream::connect_timeout,
+    )
+}
+
+fn probe_connect_by<T>(
+    resolve: impl FnOnce(Duration) -> Result<Vec<SocketAddr>, ContractError>,
+    now: impl FnMut() -> Instant,
+    connect: impl FnMut(&SocketAddr, Duration) -> std::io::Result<T>,
+) -> Result<(), ContractError> {
+    let addresses = resolve(RESOLVE_BUDGET)?;
+    connect_within_by(&addresses, PROBE_BUDGET, now, connect)
         .map(|_stream| ())
         .map_err(|kind| {
             ContractError::unreachable(format!(
@@ -860,12 +880,6 @@ mod endpoint_budget_tests {
         address
     }
 
-    /// RFC 5737 TEST-NET-1, reserved for documentation and routed nowhere, so
-    /// the attempt runs to its deadline instead of being refused.
-    fn blackhole_address() -> SocketAddr {
-        "192.0.2.1:8421".parse().expect("address")
-    }
-
     /// The budget has to describe the whole wait, not the half after the name
     /// is known. A name that cannot be answered quickly is the case that used
     /// to escape it: resolution ran to whatever the resolver decided, and only
@@ -957,56 +971,86 @@ mod endpoint_budget_tests {
         assert_eq!(stream.peer_addr().expect("peer"), healthy);
     }
 
-    /// Falling through the list may not multiply the budget by the length of
-    /// it. Two addresses that each run to the deadline on their own still have
-    /// to answer inside one budget.
     #[test]
     fn trying_every_address_stays_inside_one_budget() {
-        let started = Instant::now();
-        let outcome = connect_within(&[blackhole_address(), blackhole_address()], PROBE_BUDGET);
-        let elapsed = started.elapsed();
-        let refusal = outcome
-            .map(|_| ())
-            .expect_err("an address routed nowhere reported a connection");
-        // Without this the test passes on a host that refuses the address at
-        // once, where no budget was ever under test.
+        use std::cell::Cell;
+        use std::io::ErrorKind;
+
+        let addresses = [1, 2, 3].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        let budget = Duration::from_millis(100);
+        let now = Cell::new(Instant::now());
+        let mut attempts = Vec::new();
+        let result = connect_within_by::<()>(
+            &addresses,
+            budget,
+            || now.get(),
+            |address, remaining| {
+                attempts.push((*address, remaining));
+                let (spent, error) = match attempts.len() {
+                    1 => (37, ErrorKind::ConnectionRefused),
+                    2 => (63, ErrorKind::ConnectionReset),
+                    _ => panic!("attempt after deadline"),
+                };
+                now.set(now.get() + Duration::from_millis(spent));
+                Err(error.into())
+            },
+        );
+
+        // One deadline leaves 100 - 37 ms, then zero. Preserve the last failure.
         assert_eq!(
-            refusal,
-            std::io::ErrorKind::TimedOut,
-            "the address refused rather than running to the deadline",
+            attempts,
+            [(addresses[0], budget), (addresses[1], Duration::from_millis(63))]
         );
-        assert!(
-            elapsed < PROBE_BUDGET * 2,
-            "each address took a budget of its own: {elapsed:?}",
+        assert_eq!(result, Err(ErrorKind::ConnectionReset));
+
+        let expired = connect_within_by::<()>(
+            &addresses,
+            Duration::ZERO,
+            || now.get(),
+            |_, _| panic!("zero budget must preclude even the first attempt"),
         );
+        assert_eq!(expired, Err(ErrorKind::TimedOut));
     }
 
-    /// Resolution used to be paid out of the connection's budget: whatever was
-    /// left once the name was known is all the connection got, so a CoreDNS
-    /// cold cache that spent 180 ms of 250 left 70 ms and a healthy Service
-    /// answered COMPANY_UNREACHABLE. The two are separate now, so the
-    /// connection runs to its own deadline however long the name took.
-    ///
-    /// The resolver is slow on purpose, as in the bound test above: no real
-    /// name is reliably slow, and this split only shows against one that is.
     #[test]
     fn a_resolution_that_spends_its_own_budget_leaves_the_connection_a_whole_one() {
-        let addresses = within(RESOLVE_BUDGET, || {
-            std::thread::sleep(RESOLVE_BUDGET - Duration::from_millis(20));
-            vec![blackhole_address()]
-        })
-        .expect("a resolver inside its own budget was abandoned");
-        let started = Instant::now();
-        let outcome = connect_within(&addresses, CONNECT_BUDGET);
-        let elapsed = started.elapsed();
-        assert!(
-            outcome.is_err(),
-            "an address routed nowhere reported a connection",
+        use std::cell::Cell;
+        use std::io::ErrorKind;
+
+        let addresses = [4, 5, 6].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        let start = Instant::now();
+        let now = Cell::new(start);
+        let mut attempts = Vec::new();
+        let result = probe_connect_by(
+            |budget| {
+                assert_eq!(budget, Duration::from_millis(250));
+                now.set(now.get() + budget);
+                Ok(addresses.to_vec())
+            },
+            || now.get(),
+            |address, remaining| {
+                attempts.push((*address, remaining));
+                match attempts.len() {
+                    1 => {
+                        assert_eq!(now.get(), start + Duration::from_millis(250));
+                        now.set(now.get() + Duration::from_millis(81));
+                        Err(ErrorKind::ConnectionRefused.into())
+                    }
+                    2 => Ok(()),
+                    _ => panic!("continued after success"),
+                }
+            },
         );
-        assert!(
-            elapsed >= CONNECT_BUDGET,
-            "the connection gave up on what resolution left, not on its own budget: {elapsed:?}",
+
+        // Resolution cannot debit TCP, but the first TCP attempt costs 81 of 200 ms.
+        assert_eq!(
+            attempts,
+            [
+                (addresses[0], Duration::from_millis(200)),
+                (addresses[1], Duration::from_millis(119)),
+            ]
         );
+        assert!(result.is_ok());
     }
 
     /// The probe gives the connection `PROBE_BUDGET`, not the 250 ms the
