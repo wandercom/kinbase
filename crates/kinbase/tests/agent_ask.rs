@@ -729,3 +729,224 @@ fn a_facts_bearer_without_a_request_signature_is_refused() {
         "unsigned bearer was not refused: {response}"
     );
 }
+
+
+fn gateway_request(
+    socket: std::net::TcpStream,
+    tls: std::sync::Arc<rustls::ServerConfig>,
+    upstream: std::net::SocketAddr,
+    authorization: &str,
+    refuse: bool,
+) -> std::io::Result<(bool, bool)> {
+    use std::io::{self, BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    const MAX_RESPONSE: u64 = 4 * 1024 * 1024;
+
+    socket.set_read_timeout(Some(TIMEOUT))?;
+    socket.set_write_timeout(Some(TIMEOUT))?;
+    let connection = rustls::ServerConnection::new(tls).map_err(io::Error::other)?;
+    let mut client = BufReader::new(rustls::StreamOwned::new(connection, socket));
+
+    let mut head = String::new();
+    let mut headers = (&mut client).take(32 * 1024);
+    while headers.read_line(&mut head)? != 0 {
+        if head.ends_with("\r\n\r\n") {
+            break;
+        }
+    }
+    let invalid_request = || io::Error::new(io::ErrorKind::InvalidData, "invalid gateway request");
+    let head = head
+        .strip_suffix("\r\n\r\n")
+        .ok_or_else(invalid_request)?;
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().ok_or_else(invalid_request)?;
+    let target = request_line
+        .strip_prefix("GET ")
+        .and_then(|line| line.strip_suffix(" HTTP/1.1"))
+        .ok_or_else(invalid_request)?;
+    if target.split('?').next() != Some("/snapshot") {
+        return Err(invalid_request());
+    }
+
+    let mut forwarded = format!("{request_line}\r\nHost: {upstream}\r\nConnection: close\r\n");
+    let mut saw_api_key = false;
+    let mut saw_facts_token = false;
+    for line in lines {
+        let (name, value) = line.split_once(':').ok_or_else(invalid_request)?;
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("authorization") {
+            saw_api_key = value == authorization;
+            continue;
+        }
+        if name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("connection") {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("transfer-encoding")
+            || (name.eq_ignore_ascii_case("content-length") && value != "0")
+        {
+            return Err(invalid_request());
+        }
+        if name.eq_ignore_ascii_case("x-kinbase-token") {
+            saw_facts_token = value == TOKEN;
+        }
+        forwarded.push_str(line);
+        forwarded.push_str("\r\n");
+    }
+    forwarded.push_str("\r\n");
+    let client = client.get_mut();
+
+    if refuse || !saw_api_key || !saw_facts_token {
+        client.write_all(
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )?;
+    } else {
+        // Preserve the facts token and signature headers for upstream verification.
+        let mut service = TcpStream::connect_timeout(&upstream, TIMEOUT)?;
+        service.set_read_timeout(Some(TIMEOUT))?;
+        service.set_write_timeout(Some(TIMEOUT))?;
+        service.write_all(forwarded.as_bytes())?;
+        if io::copy(&mut service.take(MAX_RESPONSE + 1), client)? > MAX_RESPONSE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "gateway response too large",
+            ));
+        }
+    }
+
+    client.conn.send_close_notify();
+    client.flush()?;
+    Ok((saw_api_key, saw_facts_token))
+}
+
+fn gateway_ask(store: &Store, refuse: bool) -> (std::process::Output, bool, bool) {
+    use std::fs;
+    use std::io::ErrorKind;
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+    use std::time::Duration;
+
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    const API_KEY: &str = "fixture-gateway-key";
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind gateway");
+    listener
+        .set_nonblocking(true)
+        .expect("configure gateway listener");
+    let gateway_port = listener.local_addr().expect("gateway address").port();
+    let upstream = SocketAddr::from((Ipv4Addr::LOCALHOST, store.port));
+    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("gateway TLS versions")
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![CertificateDer::from(
+            include_bytes!("fixtures/oidc/gateway.crt.der").to_vec(),
+        )],
+        PrivateKeyDer::try_from(include_bytes!("fixtures/oidc/gateway.key.der").as_slice())
+            .expect("decode fixture gateway key"),
+    )
+    .expect("configure fixture gateway certificate");
+    let tls = Arc::new(tls);
+
+    let config_dir = store.config_home.join("kinbase");
+    let config_path = config_dir.join("config.toml");
+    let key_path = config_dir.join("gateway-key");
+    let ca_path = config_dir.join("gateway-ca.pem");
+    kinbase::crypto::write_0600(&key_path, API_KEY.as_bytes(), "fixture gateway key")
+        .expect("write fixture gateway key");
+    fs::write(&ca_path, include_bytes!("fixtures/oidc/ca.pem")).expect("write fixture gateway CA");
+    let direct_url = format!("url = \"http://{upstream}\"");
+    let config = fs::read_to_string(&config_path).expect("read fixture config");
+    assert!(
+        config.lines().any(|line| line.trim() == direct_url),
+        "fixture service URL missing"
+    );
+    let config = config.replacen(
+        &direct_url,
+        &format!("url = \"https://127.0.0.1:{gateway_port}\""),
+        1,
+    );
+    let key_path = serde_json::to_string(key_path.to_str().expect("UTF-8 fixture key path"))
+        .expect("quote fixture key path");
+    fs::write(
+        &config_path,
+        format!("{config}\ngateway_api_key_file = {key_path}\n"),
+    )
+    .expect("configure fixture gateway");
+
+    thread::scope(|scope| {
+        let (stop, stopped) = mpsc::channel::<()>();
+        let worker = scope.spawn(move || {
+            let authorization = format!("ApiKey {API_KEY}");
+            loop {
+                match listener.accept() {
+                    Ok((socket, _)) => {
+                        return gateway_request(socket, tls, upstream, &authorization, refuse)
+                            .expect("serve fixture gateway request");
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        if stopped.recv_timeout(Duration::from_millis(10))
+                            != Err(mpsc::RecvTimeoutError::Timeout)
+                        {
+                            return (false, false);
+                        }
+                    }
+                    Err(error) => panic!("accept fixture gateway request: {}", error.kind()),
+                }
+            }
+        });
+        let output = kinbase_at(&store.home, &store.config_home, &store.state_home)
+            .current_dir(&store.scratch)
+            .env("SSL_CERT_FILE", &ca_path)
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1")
+            .args(["ask", QUESTION, "--json"])
+            .output_alone()
+            .expect("ask");
+        drop(stop);
+        let (saw_api_key, saw_facts_token) = worker.join().expect("join fixture gateway");
+        (output, saw_api_key, saw_facts_token)
+    })
+}
+
+// PR #63: a direct upstream request could return the ruling while bypassing gateway auth.
+#[test]
+fn company_ask_through_https_gateway_returns_planted_ruling() {
+    let store = Store::boot(true);
+    store.plant();
+    let (out, api_key, facts_token) = gateway_ask(&store, false);
+    assert!(api_key, "gateway did not receive the expected ApiKey");
+    assert!(facts_token, "gateway did not receive the raw facts token");
+    assert!(out.status.success());
+    let brief: serde_json::Value = serde_json::from_slice(&out.stdout).expect("expected JSON brief");
+    assert!(brief["rulings"][0]["statement"].as_str() == Some(FACTS[0].statement));
+    personal_quiet(&store.personal);
+}
+
+// PR #63: a refused cold refresh must not fall back to a brief, even on stderr.
+#[test]
+fn company_ask_refused_by_gateway_without_snapshot_reports_cache_expired() {
+    let store = Store::boot(true);
+    store.plant();
+    std::fs::create_dir_all(&store.cache).unwrap();
+    assert!(std::fs::read_dir(&store.cache).unwrap().next().is_none());
+
+    let (out, api_key, facts_token) = gateway_ask(&store, true);
+    assert!(api_key, "refusal did not reach gateway with expected ApiKey");
+    assert!(facts_token, "refusal did not carry the raw facts token");
+    assert_eq!(out.status.code(), Some(kinbase::error::exit_for("CACHE_EXPIRED")));
+    assert!(error_field(&out, "code") == "CACHE_EXPIRED");
+    for stream in [&out.stdout, &out.stderr] {
+        let text = String::from_utf8_lossy(stream);
+        assert!(!text.contains("\"rulings\""));
+        assert!(!text.contains(FACTS[0].statement));
+        assert!(!text.contains("RULINGS"));
+    }
+    personal_quiet(&store.personal);
+}
