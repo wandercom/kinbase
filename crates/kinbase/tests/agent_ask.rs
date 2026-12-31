@@ -53,7 +53,18 @@ const FACTS: [Fact; 3] = [
         heading: "PAST WORK",
     },
 ];
+// Own the child from spawn, including while waiting for the readiness banner.
+struct CompanyService(Child);
+
+impl Drop for CompanyService {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 struct Store {
+    service: CompanyService,
     _temp: TempDir,
     home: PathBuf,
     config_home: PathBuf,
@@ -61,27 +72,23 @@ struct Store {
     personal: PathBuf,
     scratch: PathBuf,
     cache: PathBuf,
-    child: Child,
     port: u16,
     root: PrivateKey,
     client: Client,
     as_of: String,
 }
 
-impl Drop for Store {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 fn kinbase_at(home: &Path, config: &Path, state: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_kinbase"));
     command
+        .env_clear()
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", config)
-        .env("XDG_STATE_HOME", state)
-        .env_remove("KINBASE_COMPANY_URL")
-        .env_remove("KINBASE_CLIENT_KEY_FD");
+        .env("XDG_STATE_HOME", state);
+    // The project probes need to find Git, including on nonstandard toolchains.
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
     command
 }
 fn isolated(git: bool) -> (TempDir, PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
@@ -139,6 +146,7 @@ impl Store {
         kinbase::crypto::write_0600(&service_config, service.as_bytes(), "service config")
             .expect("service");
         let init = kinbase_at(&home, &config_home, &state_home)
+            .current_dir(&scratch)
             .args(["company", "init", "--config"])
             .arg(&service_config)
             .output_alone()
@@ -149,7 +157,8 @@ impl Store {
             out(&init.stdout),
             out(&init.stderr)
         );
-        let mut child = kinbase_at(&home, &config_home, &state_home)
+        let child = kinbase_at(&home, &config_home, &state_home)
+            .current_dir(&scratch)
             .args(["company", "serve", "--config"])
             .arg(&service_config)
             .arg("--json")
@@ -158,8 +167,9 @@ impl Store {
             .stderr(Stdio::null())
             .spawn_alone()
             .expect("serve");
+        let mut service = CompanyService(child);
         let mut banner = String::new();
-        BufReader::new(child.stdout.take().expect("stdout"))
+        BufReader::new(service.0.stdout.take().expect("stdout"))
             .read_line(&mut banner)
             .expect("banner");
         assert!(banner.contains("company-serving"), "{banner}");
@@ -197,7 +207,7 @@ impl Store {
             personal,
             scratch,
             cache,
-            child,
+            service,
             port,
             root: company_root,
             client,
@@ -264,9 +274,20 @@ impl Store {
             .output_alone()
             .expect("ask")
     }
+    fn rotate_configured_root(&self) {
+        // Replace only the public key bytes, keeping the file, URL, client
+        // credentials, cache and question unchanged.
+        let replacement = PrivateKey::generate().public().to_hex();
+        assert_ne!(replacement, self.root.public().to_hex());
+        fs::write(
+            self.config_home.join("kinbase/root-public.key"),
+            format!("{replacement}\n"),
+        )
+        .expect("rotate configured Company root");
+    }
     fn stop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.service.0.kill().expect("stop Company service");
+        self.service.0.wait().expect("reap Company service");
     }
 }
 fn write_user_config(
@@ -534,6 +555,103 @@ fn ask_prints_no_brief_when_the_company_root_does_not_verify() {
     );
 }
 
+fn assert_rotation_refused(refused: &Output, case: &str) {
+    for (name, stream) in [("stdout", &refused.stdout), ("stderr", &refused.stderr)] {
+        let text = out(stream);
+        for fact in &FACTS {
+            assert!(
+                !text.contains(fact.statement),
+                "old-root fact on {name} ({case}, exit {})",
+                refused.status
+            );
+        }
+        assert!(
+            !text.contains("\"rulings\"") && !text.lines().any(is_heading),
+            "brief on {name} after root rotation ({case})"
+        );
+    }
+    // Even an empty success would grant authority to an unverified snapshot.
+    assert!(!refused.status.success(), "untrusted cache accepted ({case})");
+    let code = error_field(refused, "code");
+    assert!(kinbase::error::CODES.contains(&code.as_str()), "{case}: {code}");
+    assert_eq!(
+        refused.status.code(),
+        Some(kinbase::error::exit_for(&code)),
+        "{case}: {code}"
+    );
+}
+
+// PR 93, D1/C1: a cache authenticated before a root change cannot authorize
+// a new brief, even if the Company service still signs with the old key.
+#[test]
+fn ask_rechecks_the_configured_root_before_reusing_a_warm_cache() {
+    for offline in [true, false] {
+        for explicit_time in [false, true] {
+            // A refusal may discard the cache. Warm each history independently.
+            let mut store = Store::boot(true);
+            store.plant();
+            let instant = store.as_of.clone();
+            let as_of = explicit_time.then_some(instant.as_str());
+            let warm = brief(&store.ask(true, as_of));
+            assert_eq!(warm["rulings"][0]["statement"], FACTS[0].statement);
+
+            if offline {
+                store.stop();
+                let cached = brief(&store.ask(true, as_of));
+                assert_eq!(cached["rulings"][0]["statement"], FACTS[0].statement);
+                if let Some(at) = as_of {
+                    assert_eq!(cached["as_of"], at);
+                } else {
+                    let issued_at = warm["as_of"].as_str().expect("signed snapshot instant");
+                    assert_eq!(cached["as_of_source"], "authority-snapshot:issued_at");
+                    assert_eq!(cached["as_of"], issued_at);
+                }
+            }
+
+            store.rotate_configured_root();
+            let case = format!("offline={offline}, explicit_time={explicit_time}");
+            assert_rotation_refused(&store.ask(true, as_of), &case);
+            personal_quiet(&store.personal);
+        }
+    }
+}
+
+// C1: a signed unchanged-content renewal must preserve offline use without
+// granting the previous root authority after the operator rotates the key.
+#[test]
+fn ask_rechecks_the_configured_root_after_an_unchanged_renewal() {
+    const FRESHNESS_SECONDS: i64 = 60;
+    let mut store = Store::boot_for(true, FRESHNESS_SECONDS);
+    store.plant();
+    let initial = brief(&store.ask(true, None));
+    assert_eq!(initial["rulings"][0]["statement"], FACTS[0].statement);
+    let issued_at = initial["as_of"].as_str().expect("signed snapshot instant");
+
+    // Request a time just beyond the signed snapshot's validity. The future
+    // query itself need not have a brief. Doctor must confirm the renewal.
+    let issued = chrono::DateTime::parse_from_rfc3339(issued_at).expect("snapshot time");
+    let after_expiry = (issued + chrono::Duration::seconds(FRESHNESS_SECONDS + 1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let _ = store.ask(true, Some(&after_expiry));
+    store.stop();
+    let doctor = kinbase_at(&store.home, &store.config_home, &store.state_home)
+        .current_dir(&store.scratch)
+        .args(["doctor", "--json"])
+        .output_alone()
+        .expect("inspect renewed cache");
+    let report: Value = serde_json::from_slice(&doctor.stdout).expect("doctor JSON");
+    let record = &report["cache_freshness_record"];
+    assert_eq!(record["source"], "unchanged-receipt");
+    assert_eq!(record["verified"], true);
+
+    let cached = brief(&store.ask(true, Some(issued_at)));
+    assert_eq!(cached["as_of"], issued_at);
+    assert_eq!(cached["rulings"][0]["statement"], FACTS[0].statement);
+    store.rotate_configured_root();
+    assert_rotation_refused(&store.ask(true, Some(issued_at)), "offline after renewal");
+    personal_quiet(&store.personal);
+}
+
 #[test]
 fn ask_withholds_a_fact_whose_architecture_scope_has_two_authorities() {
     let store = Store::boot(true);
@@ -745,6 +863,9 @@ fn gateway_request(
     const TIMEOUT: Duration = Duration::from_secs(10);
     const MAX_RESPONSE: u64 = 4 * 1024 * 1024;
 
+    // On macOS the accepted socket can inherit the listener's nonblocking mode.
+    // The TLS stream needs blocking I/O with the deadlines below.
+    socket.set_nonblocking(false)?;
     socket.set_read_timeout(Some(TIMEOUT))?;
     socket.set_write_timeout(Some(TIMEOUT))?;
     let connection = rustls::ServerConnection::new(tls).map_err(io::Error::other)?;
