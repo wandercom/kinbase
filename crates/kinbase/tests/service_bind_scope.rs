@@ -7,6 +7,8 @@
 //! mention it keeps refusing a routable bind, because the failure mode of
 //! getting this wrong is a Company store answering the open internet.
 
+#[path = "service_bind_scope/child_temp_root.rs"]
+mod child_temp_root;
 mod support;
 
 use std::fs::{self, OpenOptions};
@@ -137,6 +139,7 @@ fn init_with_config(directory: &Path, config: &Path) -> (bool, String) {
 fn scratch() -> TempDir {
     let temp = TempDir::new().unwrap();
     fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    child_temp_root::observe(temp.path());
     temp
 }
 
@@ -161,6 +164,10 @@ fn init_cases_run_with_only_their_fixture_settings() {
         let output = Command::new(&executable)
             .current_dir(home)
             .env_clear()
+            .env(
+                child_temp_root::EXPECTED_ROOT,
+                std::env::temp_dir().canonicalize().unwrap(),
+            )
             .env("HOME", home)
             // Keep child scratch files under the configured temp root.
             .env("TMPDIR", home)
@@ -231,6 +238,10 @@ fn init_cases_ignore_and_preserve_malformed_parent_settings() {
     let cases = INIT_CASES;
     let output = Command::new(std::env::current_exe().unwrap())
         .env_clear()
+        .env(
+            child_temp_root::EXPECTED_ROOT,
+            std::env::temp_dir().canonicalize().unwrap(),
+        )
         .env("HOME", home)
         // Keep child scratch files under the configured temp root.
         .env("TMPDIR", home)
