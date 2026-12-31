@@ -29,14 +29,20 @@ pub fn rebuild(
     authority_cursor: Option<u64>,
     json: bool,
 ) -> Result<(), ContractError> {
-    if store == crate::StoreKind::Company {
+    let mut as_of = as_of.clone();
+    if store == crate::StoreKind::Company || as_of.follows_snapshot {
         // A Company rebuild reduces the published event set at the current
         // cursor; refresh the snapshot when Company is reachable and keep the
         // cached one otherwise.
         if let Ok(launcher) = crate::launcher::Launcher::load() {
-            let _ = crate::repository::RepoContext::load(launcher, repo, true, Some(&as_of.as_of));
+            if let Ok((_, latest)) =
+                crate::repository::RepoContext::load_online(launcher, repo, &as_of)
+            {
+                as_of = latest;
+            }
         }
     }
+    let as_of = &as_of;
     let data = load_store(launcher, repo, store, &as_of.as_of)?;
     let private_observations = launcher.private_store()?.values(
         "SELECT record FROM observations ORDER BY observed_at, observation_id",
@@ -231,7 +237,7 @@ pub fn explain(
         .company_cache()?
         .and_then(|(cache, _)| cache.meta("authority_cursor"))
         .unwrap_or_else(|| "0".to_owned());
-    let (authority_snapshot_cursor, authority_snapshot_source) =
+    let (mut authority_snapshot_cursor, authority_snapshot_source) =
         crate::repository::ensure_authority_snapshot(
             launcher,
             authority_cursor
@@ -245,9 +251,23 @@ pub fn explain(
     // unreachable Company leaves the cached snapshot in place (truth table).
     let online_context = Repository::discover(repo).ok().and_then(|_| {
         crate::launcher::Launcher::load().ok().and_then(|launcher| {
-            crate::repository::RepoContext::load(launcher, repo, true, Some(&as_of.as_of)).ok()
+            crate::repository::RepoContext::load_online(launcher, repo, as_of).ok()
         })
     });
+    let (online_context, as_of) = match online_context {
+        Some((context, latest)) => (Some(context), latest),
+        None => (None, as_of.clone()),
+    };
+    let as_of = &as_of;
+    if as_of.follows_snapshot && authority_cursor.is_none() {
+        // The same refresh may have brought rulings past the cursor above.
+        if let Some(cursor) = launcher
+            .company_cache()?
+            .and_then(|(cache, _)| cache.meta("authority_cursor"))
+        {
+            authority_snapshot_cursor = cursor;
+        }
+    }
     let service_cursor = launcher
         .company_cache()?
         .and_then(|(cache, _)| cache.meta("cursor"))
@@ -626,37 +646,10 @@ pub(crate) fn load_store(
                     let (snapshot_events, snapshot_unknowns) = snapshot_company_events(&snapshot);
                     events.extend(snapshot_events);
                     unknowns.extend(snapshot_unknowns);
-                    revocations.extend(
-                        crate::json::get_array(&snapshot, "revocations")
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|record| serde_json::from_value(record.clone()).ok()),
-                    );
-                    // One scope of a key that stays registered elsewhere; the
-                    // reducer withdraws only what the key warranted there.
-                    revocations.extend(
-                        crate::json::get_array(&snapshot, "scope_revocations")
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|record| {
-                                serde_json::from_value::<Revocation>(record.clone()).ok()
-                            })
-                            .filter(|revocation| revocation.scope.is_some()),
-                    );
+                    revocations = snapshot_company_revocations(&snapshot);
                 }
-                // The signed snapshot also publishes Company's derived current
-                // view; proxy each fact into reducer input unless the admitted
-                // event already carries it (ruling: no duplicate authority).
                 if let Ok(facts) = cache.snapshot_fact_documents() {
-                    for proxied in facts.iter().filter_map(proxy_event) {
-                        let proxied = proxied?;
-                        if !events
-                            .iter()
-                            .any(|event| event.event.event_id == proxied.event.event_id)
-                        {
-                            events.push(proxied);
-                        }
-                    }
+                    add_company_fact_proxies(&mut events, &facts)?;
                 }
             }
             // Local signed Company events include authority answers written by
@@ -719,51 +712,8 @@ pub(crate) fn load_store(
                 .ok()
                 .flatten()
                 .and_then(|(cache, _root)| cache.snapshot().ok().flatten())
-                .map(|snapshot| {
-                    let revoked: BTreeSet<String> =
-                        crate::json::get_array(&snapshot, "revocations")
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|record| {
-                                crate::json::get_str(record, "revoked_key").map(str::to_owned)
-                            })
-                            .collect();
-                    let mut active: BTreeMap<String, Option<String>> = BTreeMap::new();
-                    for entry in crate::json::get_array(&snapshot, "registry")
-                        .into_iter()
-                        .flatten()
-                    {
-                        if crate::json::get_str(entry, "status") != Some("active") {
-                            continue;
-                        }
-                        let Some(scope) = crate::json::get_str(entry, "scope") else {
-                            continue;
-                        };
-                        let revoked_key =
-                            crate::json::get_str(entry, "public_key").unwrap_or_default();
-                        if revoked.contains(revoked_key) {
-                            continue;
-                        }
-                        let identity =
-                            crate::json::get_str(entry, "authority_id").map(str::to_owned);
-                        active
-                            .entry(scope.to_owned())
-                            .and_modify(|existing| {
-                                if existing.is_none() || existing.as_deref() != identity.as_deref()
-                                {
-                                    *existing = None;
-                                }
-                            })
-                            .or_insert(identity);
-                    }
-                    let authority_owner_by_scope = active
-                        .into_iter()
-                        .filter_map(|(scope, owner)| Some((scope, owner?)))
-                        .collect::<BTreeMap<String, String>>();
-                    let steward_authority_id =
-                        authority_owner_by_scope.get("company:root").cloned();
-                    (authority_owner_by_scope, steward_authority_id)
-                })
+                .as_ref()
+                .map(snapshot_authority_owners)
                 .unwrap_or_default();
             Ok(StoreData {
                 events,
@@ -801,6 +751,105 @@ pub(crate) fn load_store(
             })
         }
     }
+}
+
+/// Reduce only the evidence carried in the authenticated Company-wide snapshot.
+pub(crate) fn load_company_snapshot(
+    snapshot: &crate::company::cache::VerifiedCompanySnapshot,
+) -> Result<StoreData, ContractError> {
+    let document = snapshot.document();
+    let (mut events, unknowns) = snapshot_company_events(document);
+    add_company_fact_proxies(&mut events, &snapshot.fact_documents())?;
+    for admitted in &mut events {
+        admitted.event.store_kind = "company".to_owned();
+    }
+    let (authority_owner_by_scope, steward_authority_id) = snapshot_authority_owners(document);
+    Ok(StoreData {
+        events,
+        unknowns,
+        tombstones: Vec::new(),
+        revocations: snapshot_company_revocations(document),
+        authority_cursor: snapshot
+            .freshness_field("authority_cursor")
+            .unwrap_or("0")
+            .to_owned(),
+        certificate_valid: true,
+        authority_owner_by_scope,
+        steward_authority_id,
+    })
+}
+
+fn snapshot_company_revocations(snapshot: &Value) -> Vec<Revocation> {
+    let mut revocations: Vec<Revocation> = crate::json::get_array(snapshot, "revocations")
+        .into_iter()
+        .flatten()
+        .filter_map(|record| serde_json::from_value(record.clone()).ok())
+        .collect();
+    // A scope revocation withdraws only what the key warranted in that scope.
+    revocations.extend(
+        crate::json::get_array(snapshot, "scope_revocations")
+            .into_iter()
+            .flatten()
+            .filter_map(|record| serde_json::from_value::<Revocation>(record.clone()).ok())
+            .filter(|revocation| revocation.scope.is_some()),
+    );
+    revocations
+}
+
+/// Proxy Company's published derived facts that the admitted events do not carry.
+fn add_company_fact_proxies(
+    events: &mut Vec<AdmittedEvent>,
+    facts: &[Value],
+) -> Result<(), ContractError> {
+    for proxied in facts.iter().filter_map(proxy_event) {
+        let proxied = proxied?;
+        if !events
+            .iter()
+            .any(|event| event.event.event_id == proxied.event.event_id)
+        {
+            events.push(proxied);
+        }
+    }
+    Ok(())
+}
+
+fn snapshot_authority_owners(snapshot: &Value) -> (BTreeMap<String, String>, Option<String>) {
+    let revoked: BTreeSet<&str> = crate::json::get_array(snapshot, "revocations")
+        .into_iter()
+        .flatten()
+        .filter_map(|record| crate::json::get_str(record, "revoked_key"))
+        .collect();
+    let mut active: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for entry in crate::json::get_array(snapshot, "registry")
+        .into_iter()
+        .flatten()
+    {
+        if crate::json::get_str(entry, "status") != Some("active") {
+            continue;
+        }
+        let Some(scope) = crate::json::get_str(entry, "scope") else {
+            continue;
+        };
+        let key = crate::json::get_str(entry, "public_key").unwrap_or_default();
+        if revoked.contains(key) {
+            continue;
+        }
+        let identity = crate::json::get_str(entry, "authority_id").map(str::to_owned);
+        active
+            .entry(scope.to_owned())
+            .and_modify(|existing| {
+                if existing.is_none() || existing.as_deref() != identity.as_deref() {
+                    *existing = None;
+                }
+            })
+            .or_insert(identity);
+    }
+    let authority_owner_by_scope = active
+        .into_iter()
+        .filter_map(|(scope, owner)| Some((scope, owner?)))
+        .collect::<BTreeMap<String, String>>();
+    let steward_authority_id = authority_owner_by_scope.get("company:root").cloned();
+    (authority_owner_by_scope, steward_authority_id)
 }
 
 /// Company evidence as the client reducer consumes it.
@@ -1210,12 +1259,10 @@ pub fn admit(
             // document would arrive with exactly the weight of the commits it is
             // meant to outrank. Provenance still clamps this, so an agent-written
             // document claiming `north_star` cannot reach `ratified`.
-            standing: match observation.atom_kind.as_deref() {
-                Some("north_star") | Some("invariant") | Some("directional") => {
-                    "ratified".to_owned()
-                }
-                _ => "present".to_owned(),
-            },
+            standing: crate::model::observation_standing(
+                observation.atom_kind.as_deref(),
+                &observation.provenance,
+            ),
             provenance: observation.provenance.clone(),
             governs_paths: observation.governs_paths.clone(),
             anchors: observation.anchors.clone(),

@@ -209,6 +209,17 @@ pub fn effective_standing(standing: &str, provenance: &str) -> String {
     }
 }
 
+/// The standing an ingested observation is admitted at: `present`, except a
+/// direction-bearing kind, and always clamped by provenance. Ingest reports it
+/// and corpus admission signs it, so the two cannot disagree.
+pub fn observation_standing(atom_kind: Option<&str>, provenance: &str) -> String {
+    let claimed = match atom_kind {
+        Some("north_star") | Some("invariant") | Some("directional") => "ratified",
+        _ => "present",
+    };
+    effective_standing(claimed, provenance)
+}
+
 pub fn default_standing_pub() -> String {
     default_standing()
 }
@@ -391,8 +402,8 @@ pub fn action_of(event: &FactEvent) -> Option<&str> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct Observation {
     /// Authorship of the underlying evidence, carried from the adapter that read
-    /// it. Adapters were already computing this -- git trailers, ticket creators,
-    /// Kindex `prov_who` -- and ingest dropped it on the floor, so every fact
+    /// it. Adapters were already computing this -- git trailers, ticket creators
+    /// -- and ingest dropped it on the floor, so every fact
     /// derived from a bulk source arrived as `unknown` however well the source
     /// identified its author. Without it the provenance ceiling has nothing to
     /// clamp and agent-written evidence can climb to `prevalent`.

@@ -27,21 +27,25 @@ pub fn parse_or_exit() -> Cli {
             let args: Vec<String> = std::env::args().skip(1).collect();
             let json = args.iter().any(|arg| arg == "--json");
             let contract_error = usage_error(&args, error.to_string());
-            print_error(json, &contract_error);
+            let native_stop = args.starts_with(&["hooks".into(), "dispatch".into()])
+                && matches!(args.get(2).map(String::as_str), Some("codex" | "claude" | "grok"))
+                && args.get(3).is_some_and(|event| event == "Stop");
+            print_error(json, &contract_error, native_stop);
             std::process::exit(contract_error.exit());
         }
     }
 }
 
 pub fn run(json: bool, command: Command) {
-    let result = dispatch(json, command);
+    let mut native_stop = !json && matches!(&command, Command::Hooks(hook) if hook.is_stop_dispatch());
+    let result = dispatch(json, command, &mut native_stop);
     if let Err(error) = result {
-        print_error(json, &error);
+        print_error(json, &error, native_stop);
         std::process::exit(error.exit());
     }
 }
 
-fn print_error(json: bool, error: &ContractError) {
+fn print_error(json: bool, error: &ContractError, native_stop: bool) {
     if json {
         let document = error
             .output_document
@@ -55,10 +59,15 @@ fn print_error(json: bool, error: &ContractError) {
         println!("{}", line);
         eprintln!("{}", line);
     } else {
-        println!("{}: {}", error.code, error.message);
-        println!("remediation: {}", error.remediation);
-        println!("retryable: {}", error.retryable);
-        println!("evidence_id: {}", error.evidence_id);
+        let message = format!(
+            "{}: {}\nremediation: {}\nretryable: {}\nevidence_id: {}",
+            error.code, error.message, error.remediation, error.retryable, error.evidence_id
+        );
+        if native_stop {
+            eprintln!("{message}");
+        } else {
+            println!("{message}");
+        }
     }
 }
 
@@ -67,7 +76,12 @@ fn usage_error(_args: &[String], _detail: String) -> ContractError {
     ContractError::invariant("malformed command line; no state was changed")
 }
 
-fn dispatch(json: bool, command: Command) -> Result<(), ContractError> {
+fn dispatch(json: bool, command: Command, native_stop: &mut bool) -> Result<(), ContractError> {
+    if matches!(command, Command::Hooks(HookCommand::Dispatch { .. })) {
+        // The host, not kinbase, launched this process: drop what it leaked
+        // instead of failing every hook (exit 4) on it.
+        crate::sandbox::mark_host_launched();
+    }
     let launcher = crate::launcher::Launcher::load()?;
     match command {
         Command::Auth(AuthCommand::Login) => {
@@ -140,6 +154,7 @@ fn dispatch(json: bool, command: Command) -> Result<(), ContractError> {
                 host.map(|h| match h {
                     Host::Codex => "codex",
                     Host::Claude => "claude",
+                    Host::Grok => "grok",
                 }),
                 json,
             )
@@ -273,6 +288,13 @@ fn dispatch(json: bool, command: Command) -> Result<(), ContractError> {
             let repo = repo
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
             let as_of = resolve_as_of(&launcher, &repo, as_of.as_deref())?;
+            // It advances to the snapshot by itself, but only asks for a newer
+            // one when the cached one has aged.
+            let as_of = if as_of.follows_snapshot {
+                crate::repository::RepoContext::load_online(launcher.clone(), &repo, &as_of)?.1
+            } else {
+                as_of
+            };
             crate::projector::run(
                 &launcher,
                 &repo,
@@ -387,10 +409,10 @@ fn dispatch(json: bool, command: Command) -> Result<(), ContractError> {
                 &event,
                 json,
             );
-            if let Some(claim) = claim {
-                crate::session::finish_pending(claim, observed.as_ref().err());
-            }
-            observed.map_err(internal)?;
+            let settled = claim.map_or(Ok(()), |claim| {
+                crate::session::finish_pending(claim, observed.as_ref().err())
+            });
+            observed.and(settled).map_err(internal)?;
         }
         Command::Session(SessionCommand::Checkpoint { session }) => {
             crate::session::checkpoint(&session, json).map_err(internal)?;
@@ -398,11 +420,22 @@ fn dispatch(json: bool, command: Command) -> Result<(), ContractError> {
         Command::Session(SessionCommand::End { session }) => {
             crate::session::end(&session, json).map_err(internal)?;
         }
+        Command::Session(SessionCommand::AbandonFanout {
+            repo,
+            destination,
+            candidates,
+            apply,
+        }) => {
+            let repo = repo
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            crate::session::abandon_fanouts(&repo, &destination, &candidates, apply, json)
+                .map_err(internal)?;
+        }
         Command::Questions(command) => {
             crate::questions::dispatch(command, json).map_err(internal)?;
         }
         Command::Hooks(command) => {
-            crate::hooks::dispatch(command, json).map_err(internal)?;
+            crate::hooks::dispatch(command, json, native_stop).map_err(internal)?;
         }
     }
     Ok(())
@@ -461,8 +494,17 @@ fn resolve_as_of(
     repo_path: &Path,
     explicit: Option<&str>,
 ) -> Result<crate::time::AsOf, ContractError> {
-    if let Some(text) = explicit {
-        return explicit_as_of(text);
+    let snapshot = explicit == Some("snapshot");
+    if let Some(text) = explicit.filter(|_| !snapshot) {
+        return crate::time::AsOf::explicit(text).map_err(|message| {
+            ContractError::new(
+                "CONFIG_INVARIANT",
+                message,
+                "Pass --as-of as RFC 3339 UTC with millisecond precision, e.g. 2026-09-07T12:00:00.000Z, or as `snapshot`.",
+                false,
+                crate::error::ExitCode::Refused,
+            )
+        });
     }
 
     let as_of_error = |message: String| {
@@ -486,15 +528,22 @@ fn resolve_as_of(
         };
         match per_repo.or(store.meta("proof-clock:default")?) {
             Some(value) => crate::time::AsOf::recorded(value.trim()).map_err(as_of_error)?,
-            None => {
-                return Err(as_of_error(
-                    "no recorded proof clock is available; --as-of is required".to_owned(),
-                ))
-            }
+            None => crate::repository::snapshot_clock(launcher).ok_or_else(|| {
+                as_of_error("no recorded proof clock is available; --as-of is required".to_owned())
+            })?,
         }
     };
-    // The verified authority snapshot is recorded proof of a later instant.
-    Ok(crate::repository::advance_as_of(launcher, &recorded))
+    // Omitted --as-of is the recorded proof clock (ruling R-1/C12). The
+    // projector and hook advance to the signed snapshot on their own, and
+    // `--as-of snapshot` asks for the same instant.
+    Ok(if snapshot {
+        crate::time::AsOf {
+            follows_snapshot: true,
+            ..crate::repository::advance_as_of(launcher, &recorded)
+        }
+    } else {
+        recorded
+    })
 }
 
 fn store_to_kind(store: Store) -> crate::StoreKind {
@@ -509,5 +558,6 @@ fn host_kind(host: Host) -> crate::HostKind {
     match host {
         Host::Codex => crate::HostKind::Codex,
         Host::Claude => crate::HostKind::Claude,
+        Host::Grok => crate::HostKind::Grok,
     }
 }

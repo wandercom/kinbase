@@ -4,6 +4,204 @@ Notable changes to Kinbase. Dates are UTC.
 
 ## Unreleased
 
+### Added
+
+- `--as-of snapshot` on `status`, `fsck`, `explain`, `project` and
+  `corpus rebuild` asks the Company for its latest signed snapshot and reads as of
+  that one, or as of the recorded proof clock when that is later. With the Company
+  out of reach, the last verified snapshot stands. A caller that wants what stands
+  now, as Kindex does when it syncs, no longer misses a fact signed after the
+  recorded clock. Omitting `--as-of` still uses the recorded clock, and `project`
+  still advances from it to the snapshot it holds.
+- `kinbase ingest kindex .kin` now reads the notes in a repository's `.kin/`, not
+  only its signed events: Kindex's `knowledge.json` and `knowledge.jsonl`, other
+  JSONL and Markdown notes beside them, and one observation each for `index.json`
+  and `code-map.json`. Before, it left these files out without saying so. It takes
+  only files Git tracks and notes marked `team` or `public`, never opens
+  `.kin/local/`, and rewrites none of these files. No note is given an author: its
+  provenance is `unknown`. Markdown and the two snapshots carry no audience, so they are read only
+  when a tracked `.kin/config` says `audience: team` or `public`. A note that leaves
+  the files is withdrawn on the next ingest, and nothing is withdrawn while a file Git
+  still tracks cannot be read. Of several versions of a note, the latest stands.
+- `kinbase session abandon-fanout --destination company:<id>`: settles this
+  repository's fan-outs to a Company destination not expected to commit them (an
+  event parked in the steward queue) as refused, so recovery stops posting them on
+  every admission. A dry run by default; `--apply` writes the refused receipt and
+  finishes the saga, and `--candidate` narrows it to named ids. A fan-out with no
+  bound event, or with Company's answer already recorded, is skipped and listed, and
+  ids that match nothing are listed as `unmatched`. A Company answer that arrives
+  after the refusal no longer reopens the fan-out as pending. The refusal is local:
+  its receipt carries `company_outcome`, which is `unknown` until a late answer shows
+  Company committed the event, and then `committed` with Company's receipt.
+- Grok Build as a host: `kinbase hooks plan|install grok` writes
+  `hooks/kinbase.json` under `$GROK_HOME` or `~/.grok`, and `[hosts] grok_version`
+  bounds its version. A prompt is recorded as Grok Build's also when Grok Build
+  runs the hook in Claude Code's settings, and once when it runs both. Grok Build
+  drops what a hook says at the start of a session, so that context comes with the
+  session's first tool call, kept within the 10,000 characters Grok Build takes from a
+  hook. Its own transcripts can't be ingested yet. The spec
+  change is a candidate, amendment 009.
+
+- What people say to a Company comes back. A contribution waiting for a steward is
+  returned by `GET /facts` and `GET /snapshot` as `contributions`, with status
+  `said-not-settled` and who to talk to, for its submitter and for readers of its
+  authority scope. `kinbase project` lists up to five that bear on the question under
+  `said_not_settled`, apart from trusted facts, with a fixed `when_challenged`
+  instruction: report it as something someone said, and send a user who disputes or
+  presses to the named authority. They come only from a snapshot the Company root signed
+  that is still inside its clocks. `/facts` pages them with `contributions_after`, and
+  they count against the hourly read ceiling. (candidate amendment 009)
+
+### Changed
+
+- A Company reader can no longer find an idea it may not read by saying it and asking
+  about it. Every answer is worked out only from the scopes the token reads, the public
+  registry, and what the same client submitted. Before this, any `facts:read` token
+  could read every question and answer in full, and every open Unknown and relaxation;
+  counts, event rows, versions and refusals showed the rest existed. A question, answer,
+  Unknown, relaxation, version, event or withdrawal in a scope the token cannot read is
+  now absent, and asking for one by id answers like one that was never made. Refusals
+  carry `talk_to`, the registry's authority for the scope. `denied_count` is gone from
+  `/facts` and `/snapshot`; `metrics` moved from `/status` to `GET /steward-queue`, which
+  needs `admin:issue`. A question is stored under an id derived from its client key and the id it
+  posted; the posted id still finds it for its asker and for the authority answering it.
+  Fact versions are numbered among those the reader may read. A relaxation from a scope
+  the reader cannot read shows what it does to the fact and not its text. What is kept
+  under a scope nobody has registered is hidden from a token without a scope list too;
+  `GET /steward-queue` lists those scopes and their Unknowns' ids under `unregistered`.
+  The record that counts how many facts a revoked key had signed, in every scope, moved
+  from `GET /revocations` and `GET /events` to `residuals` in the steward queue.
+  (candidate amendment 009)
+- A contribution waits for a steward only when its approval is signed by the
+  contribution's own signer over its exact event id and digest, and none of its fields
+  carries a secret. Before this, Company queued it without checking either.
+- A withdrawal or misextraction notice that names several statements is judged for each
+  one by the authority over that statement's scope. Before this, authority over the first
+  one named decided for all of them.
+- A statement goes to the Company only when it claims organization-wide
+  ownership. A phrase such as "company-wide", "organization-wide" or "all
+  teams" counts on its own, matched as whole words. A topic word (`policy`,
+  `standard`, `governance`, `roadmap`, `steward`) counts only right after an
+  organization word ("company policy", "the organization's roadmap").
+  "The governance guard blocks the edit" and "incorporate" no longer route to
+  the Company. (#43)
+- Omitting `--as-of` on `status`, `fsck`, `explain`, `corpus rebuild` and
+  `recall` uses the repository's recorded proof clock again
+  (`as_of_source=recorded-proof-clock`), not the cached authority snapshot's
+  `issued_at`. `project` and SessionStart still advance to the snapshot.
+- A profile with no recorded proof clock uses the `issued_at` of the authority
+  snapshot it has verified (`as_of_source=authority-snapshot:issued_at`), so an
+  installer no longer has to write a clock into the private store. With neither,
+  a command that omits `--as-of` still refuses.
+- A git commit carrying an agent `Co-authored-by:` trailer is recorded as
+  `ai_generated` whoever its author is, so its standing stays capped; existing
+  repositories re-record such commits on their next ingest. Ingest output now
+  reports each observation's `provenance` and `standing`.
+- A contested key with no answering authority opens a question, and a later
+  shrug on that key closes it.
+- `session observe` admits a message's Personal and Codebase candidates
+  before its Company candidate, so a Company failure leaves an apology in every
+  destination that already committed.
+- Once a Company endpoint has used up its read budget, the rest of that
+  command fails further requests to it at once with `COMPANY_UNREACHABLE`;
+  they stay pending and a later run retries them.
+
+### Fixed
+
+- `kinbase ingest kindex` takes a Kindex export of up to 128 MiB. It refused one
+  over 1 MiB, though an export holds a whole graph and cannot be split. One note
+  is still held to 1 MiB: a longer one is left out and named.
+- A hook that swept the prompt queue just as a worker took a prompt no longer
+  counts that worker as dead. It put the prompt back in the queue, where it waited
+  two minutes and spent one of its three attempts.
+- An observation submitted through Kindex (`kin kinbase submit` or its
+  `kinbase_submit` tool) is ingested again. Kindex hands it over in a one-row SQLite
+  file made for Kinbase, which Unreleased builds mistook for Kindex's own database
+  and refused. Any other file in that shape is still refused.
+- A record its source puts back as it was stands again on the next ingest, and the
+  version that had replaced it becomes history. The replaced version used to stay
+  current.
+- `ingest kindex` reads what `kin export --format jsonl` (or `json`) writes and
+  refuses Kindex's own database, naming the command to run. It used to open the
+  database and guess: any note whose `prov_source` or `prov_who` held other text
+  than an agent's name was recorded as written by a person, so an agent's note
+  could carry a person's standing, and its supersedes, contradicts and expiry
+  data were lost. A Kindex note's `provenance` is now always `unknown`, for rows
+  recorded earlier too. Facts already admitted to a store keep the label they
+  were signed with. A note is withdrawn when the export says it no longer stands
+  or is no longer for the team or the public; one an export leaves out still
+  stands, because an export does not say which audience it was made for. An
+  export with a note that does not say whether it stands or who it is for is
+  refused, and a note whose status Kinbase does not know is left as it was.
+  Notes marked for the organization (`org`) are skipped and counted, though a
+  team export contains them. Two exports in one source, or one with an
+  unreadable record, are refused. The 0.36 SQLite export still works, by the
+  same rules: it withdraws nothing by leaving it out.
+- A user turn the host's harness wrote is no longer recorded as the person's
+  prompt. Claude Code delivers background-task notifications, subagent and
+  peer hand-backs (with or without their `<agent-message>` envelope),
+  coordinator messages, compaction summaries, interruption
+  markers, local command output and bare system reminders through
+  UserPromptSubmit and records them as `user` transcript lines. Each sentence
+  of a subagent's report became a Personal claim in the person's voice,
+  admitted at full confidence. The hook now skips a prompt that opens with one
+  of these frames once leading reminder blocks are set aside. A frame is its
+  opening and what the harness always writes next, so a sentence that only
+  begins like one ("The coordinator sent a message yesterday, but...") is kept. `ingest
+  claude_jsonl` skips a line marked `isMeta` or `isCompactSummary`, decides by
+  `origin` when the line has one (`human` is kept), judges older lines by
+  their frame, and counts what it skipped under `skipped_source_records`.
+  A message that Chiron's Factory types into a seat's terminal (queued mail, a
+  review, a lane brief) is treated the same way although its `origin` is
+  `human`; it is known by how it opens together with the `[factory-message:…]`
+  marker it ends with, so a person who quotes a marker is still heard.
+
+- A prompt given to a headless `claude -p` run is no longer recorded as the
+  person's. A program that calls Claude Code this way (an interview tool's
+  briefing, a health check) had each sentence of its prompt admitted as the
+  person's claim. The hook knows such a run by `CLAUDE_CODE_ENTRYPOINT`, and
+  `ingest claude_jsonl` by the line's `entrypoint`; both say `sdk-cli`. A
+  prompt the person typed after `claude -p` is skipped too, since nothing
+  tells the two apart. `kinbase session observe` still records one on purpose.
+
+- `hooks dispatch` no longer exits 4 (`CONFIG_INVARIANT`, "inherited
+  descriptor(s) outside the frozen allowlist") when the host leaks an open
+  descriptor into the hook. Startup attestation closes such descriptors for a
+  hook and names them on stderr; one under the Personal root still fails it.
+  Candidate spec amendment 004 records the change.
+- `hooks dispatch` no longer exits 4 (`CONFIG_INVARIANT`, "directory mode
+  cannot be set to 0700") inside a sandbox that mounts `~/.config` read-only,
+  such as Codex's. A private directory already at 0700 and owned by the
+  current user is no longer chmodded; any other mode is still tightened or
+  refused. (#70)
+- A malformed kinbase config at `.kin/config` (one naming `kinbase-repo/`)
+  refuses with exit 5 instead of being skipped as Kindex's file.
+- GitHub exports are ordered by one clock: when any export has no date of its
+  own, all are ordered by file modification time.
+- Two concurrent checkpoints no longer fail on adding the quarantine identity
+  column, and concurrent retries of one admission commit one event.
+- A prompt the `UserPromptSubmit` hook captured and the transcript's copy of
+  the same message are one message: the transcript copy takes the hook's id,
+  so it mints no second set of candidates and receipts, and a Stop returns
+  each receipt once.
+
+### Fixed
+
+- `status` no longer slows down as saga abandonments accumulate. It read the
+  whole `orphan-abandonments.jsonl` ledger once per event it reported; it now
+  reads it once per report, and not at all when the repository has no Fact
+  events. On a repository with about 6,400 events and 2,300 abandonments, one
+  report took over 30 seconds.
+
+### Fixed
+
+- Shared admissions no longer slow down as a repository's finished fan-out
+  sagas accumulate. Recovery read every saga's `done.json` on every admission;
+  a saga seen finished is now listed in `.kin/local/journal/fanout-finished`
+  and skipped by name, and `status` skips it too. The first admission after
+  upgrade reads each finished saga once more. Journal directories stay where
+  they are.
+
 ## 0.1.2 - 2026-10-30
 
 ### Fixed
@@ -105,6 +303,13 @@ Notable changes to Kinbase. Dates are UTC.
 
 ### Fixed
 
+- Directories Kinbase creates now take the mode of the directory they are created
+  in, and a file keeps group or other access only for a class that can traverse its
+  directory. A new Personal store's event shard directories were created 0755 and
+  its events 0644 under a 0700 root; they are now 0700 and 0600. An existing store
+  keeps the modes it has, and new shards inherit them: its `events/` directories are
+  likely 0755 already. Tighten them once by hand, for example
+  `find <store> -type d -exec chmod 700 {} + && find <store> -type f -exec chmod 600 {} +`.
 - Stop, SessionEnd and PreCompact no longer slow down as the Personal store grows.
   A checkpoint appends without hashing the whole checkpoint ledger first, looks up
   its candidates' receipts in one read of the decision ledger, and counts candidates

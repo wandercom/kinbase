@@ -19,6 +19,7 @@
 //! at the dependent edit plus everything selected so far. Penalty terms are
 //! reported as the positive magnitudes the formula subtracts.
 
+use crate::company::cache::VerifiedCompanySnapshot;
 use crate::error::ContractError;
 use crate::launcher::Launcher;
 use crate::model::{CurrentFact, FactEvent};
@@ -51,6 +52,30 @@ const TIERS: [(&str, i64, i64); 7] = [
     ("authority_answer", 0, 300),
     ("broad_search", 250, 250),
 ];
+
+/// The Unknowns a projection may raise its one question about, in order.
+///
+/// Blocking Unknowns come first and keep their question per decision: the
+/// decision is what they block. An Unknown that blocks nothing here is asked
+/// once, ever: one that already has a question is skipped. Otherwise the
+/// first such Unknown returned its existing question on every projection and
+/// took the one-question break, so a second contested key was never asked;
+/// and asking it under each caller's decision (the id hashes the decision)
+/// opened one question per decision for a single conflict.
+fn questions_to_raise<'a>(
+    blocking: Vec<&'a UnknownOut>,
+    elsewhere: Vec<&'a UnknownOut>,
+    already_asked: impl Fn(&str) -> bool,
+) -> Vec<&'a UnknownOut> {
+    blocking
+        .into_iter()
+        .chain(
+            elsewhere
+                .into_iter()
+                .filter(|unknown| !already_asked(&unknown.unknown_id)),
+        )
+        .collect()
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct UnknownOut {
@@ -387,9 +412,6 @@ pub fn project_with(
     as_of: &crate::time::AsOf,
     recording: Recording,
 ) -> Result<Projection, ContractError> {
-    // Authority refresh is an optimization, not a command gate. When Company
-    // is unavailable, the cached projection is still emitted and the explicit
-    // degraded policy withholds the dependent decision.
     // A task is a query, not a durable record, but it is embedded in one: the
     // output and the query log are canonical documents, and the text rule
     // rejects control characters. A ticket pasted with its newlines used to
@@ -421,10 +443,8 @@ pub fn project_with(
                 .or_else(|| repository.uuid_hint().map(str::to_owned))
         })
         .unwrap_or_default();
-    // Stated, never silent: a refresh the service refused (a ceiling, an
-    // outage) leaves the cached snapshot in force, and the brief says so. A
-    // ruling that exists but was withheld must not read as a ruling that
-    // does not exist.
+    // On a failed refresh, a Company brief can use a verified cached snapshot
+    // and report the failure alongside the projection's degradation policy.
     let refresh = if company_only {
         crate::repository::ensure_company_authority_snapshot(launcher, &as_of.as_of)
     } else {
@@ -435,62 +455,67 @@ pub fn project_with(
             &as_of.as_of,
         )
     };
-    let authority_refresh = match refresh {
-        Ok((cursor, source)) => json!({"status": "ok", "source": source, "cursor": cursor}),
-        Err(error) => {
-            // A first refused refresh cannot become an empty successful brief.
-            if company_only {
-                let snapshot = match launcher.company_cache()? {
-                    Some((cache, _)) => {
-                        let snapshot = cache.snapshot()?;
-                        if snapshot.is_some() && cache.facts_scope().as_deref() != Some("") {
-                            let scope = cache.facts_scope().unwrap_or_else(|| "unknown".to_owned());
-                            return Err(ContractError::degraded(
-                                "CACHE_EXPIRED",
-                                format!(
-                                    "cached Company snapshot is scoped to {scope} and cannot serve a Company-wide read"
-                                ),
-                                "Restore the Company store connection and retry to fetch a Company-wide snapshot.",
-                            ));
-                        }
-                        snapshot
-                    }
-                    _ => None,
-                };
-                if snapshot.is_none() {
-                    return Err(error);
-                }
-            }
-            json!({
-                "status": "withheld",
-                "code": error.code,
-                "message": error.message,
-                "remediation": error.remediation,
-            })
-        }
-    };
-    // The refresh may have stored a later signed instant than the one the
-    // command resolved before it ran.
-    let advanced = if company_only && !as_of.as_of_source.starts_with("explicit:") {
-        crate::time::AsOf {
-            as_of: crate::repository::authority_snapshot_instant(launcher).ok_or_else(|| {
+    // A successful refresh cannot authenticate an independent later read.
+    // Keep the authenticated snapshot for every input to the Company brief.
+    let company_snapshot = if company_only {
+        let snapshot = launcher
+            .company_cache()?
+            .map(|(cache, root)| cache.verified_company_snapshot(&root))
+            .transpose()?
+            .flatten();
+        if snapshot.is_none() {
+            return Err(refresh.err().unwrap_or_else(|| {
                 ContractError::degraded(
                     "CACHE_EXPIRED",
-                    "no signed authority snapshot instant is available",
-                    "Refresh Company state or supply an explicit --as-of instant.",
+                    "no verified Company-wide snapshot is available",
+                    "Restore the Company connection and retry to fetch a Company-wide snapshot.",
                 )
-            })?,
-            as_of_source: "authority-snapshot:issued_at".to_owned(),
+            }));
         }
+        snapshot
     } else {
-        crate::repository::advance_as_of(launcher, as_of)
+        None
+    };
+    let authority_refresh = match refresh {
+        Ok((cursor, source)) => {
+            let cursor = if let Some(snapshot) = &company_snapshot {
+                snapshot.freshness_field("authority_cursor").unwrap_or("0")
+            } else {
+                &cursor
+            };
+            json!({"status": "ok", "source": source, "cursor": cursor})
+        }
+        Err(error) => json!({
+            "status": "withheld",
+            "code": error.code,
+            "message": error.message,
+            "remediation": error.remediation,
+        }),
+    };
+    let advanced = match &company_snapshot {
+        Some(_) if as_of.as_of_source.starts_with("explicit:") => as_of.clone(),
+        Some(snapshot) => crate::time::AsOf {
+            as_of: snapshot
+                .freshness_field("issued_at")
+                .ok_or_else(|| {
+                    ContractError::degraded(
+                        "CACHE_EXPIRED",
+                        "no signed authority snapshot instant is available",
+                        "Refresh Company state or supply an explicit --as-of instant.",
+                    )
+                })?
+                .to_owned(),
+            as_of_source: "authority-snapshot:issued_at".to_owned(),
+            follows_snapshot: false,
+        },
+        None => crate::repository::advance_as_of(launcher, as_of),
     };
     // Cache age is judged at the caller's proof time even when reduction
     // replays an older signed snapshot; an outage cannot make stale facts fresh.
     let freshness_as_of = if company_only {
-        &as_of.as_of
+        as_of.as_of.as_str()
     } else {
-        &advanced.as_of
+        advanced.as_of.as_str()
     };
     let as_of = &advanced;
     let mut facts = Vec::new();
@@ -512,8 +537,16 @@ pub fn project_with(
         }
     }
     let mut evidence_fact_count = 0usize;
+    let mut own_shrugs: BTreeMap<(String, String), String> = BTreeMap::new();
     for (index, (source, store)) in sources.iter().enumerate() {
-        let store_view = load_view(launcher, source, *store, as_of, freshness_as_of)?;
+        let store_view = load_view(
+            launcher,
+            source,
+            *store,
+            as_of,
+            freshness_as_of,
+            company_snapshot.as_ref(),
+        )?;
         conflict_event_ids.extend(
             store_view
                 .view
@@ -523,19 +556,52 @@ pub fn project_with(
         );
         if index >= 2 {
             evidence_fact_count += store_view.view.facts.len();
+        } else {
+            // Only this repository's own stores may settle its questions: a
+            // shrug held by an evidence repository is that repository's ruling.
+            own_shrugs.extend(
+                store_view
+                    .view
+                    .facts
+                    .iter()
+                    .filter(|fact| fact.atom_kind == "shrug" && fact.status == "current")
+                    .map(|fact| {
+                        (
+                            (fact.logical_key.clone(), fact.scope.clone()),
+                            fact.fact_id.clone(),
+                        )
+                    }),
+            );
         }
         facts.extend(store_view.view.facts);
         view_unknowns.extend(store_view.view.unknowns);
         ingested_events.extend(store_view.events);
         references.extend(store_view.references);
     }
+    // A `shrug` ruled after a question was raised settles that question too.
+    // The reducer drops the key's derived Unknowns, but a question already
+    // raised and its persisted Unknown stayed open for every later read, so the
+    // shrug never became terminal (amendment 003, `shrug`). Closed before the
+    // closure set is read, so this projection already honours it.
+    // A failed closure must not refuse the projection: the question stays
+    // open, which is the state it was already in, and the failure is reported.
+    if recording == Recording::Full && !own_shrugs.is_empty() {
+        if let Err(error) = crate::questions::close_shrugged(repo, &own_shrugs) {
+            crate::output::diagnostic(
+                "shrug-closure-failed",
+                json!({"code": error.code, "message": error.message}),
+            );
+        }
+    }
     // A closure record is authoritative across stores: the original Unknown
     // remains in append-only history, but no later projection may treat it as
-    // still blocking after the signed answer.
-    let closed_unknown_ids: BTreeSet<String> =
+    // still blocking after the signed answer. Company-only reads take their
+    // Unknown history from the authenticated snapshot.
+    let closed_unknown_ids: BTreeSet<String> = if company_only {
+        BTreeSet::new()
+    } else {
         [crate::StoreKind::Company, crate::StoreKind::Codebase]
             .into_iter()
-            .filter(|store| !company_only || *store == crate::StoreKind::Company)
             .filter_map(|store| crate::store::read_records(store, repo, "unknowns.jsonl").ok())
             .flatten()
             .filter(|record| {
@@ -551,7 +617,8 @@ pub fn project_with(
                     .and_then(Value::as_str)
                     .map(str::to_owned)
             })
-            .collect();
+            .collect()
+    };
     view_unknowns.retain(|unknown| !closed_unknown_ids.contains(&unknown.unknown_id));
     facts.sort_by(|left, right| left.fact_id.cmp(&right.fact_id));
 
@@ -794,7 +861,15 @@ pub fn project_with(
         ));
     }
 
-    let question_id = if !has_blocking_unknown || recording == Recording::ReadOnly {
+    // A contested key asks even when it blocks nothing this projection decides.
+    // Gating the question stage on a blocker alone left the conflict branch
+    // below unreachable, so a conflict on a key nobody named as blocked was
+    // never asked about (amendment 003, `unknown`).
+    let has_open_conflict = open_unknowns
+        .iter()
+        .any(|unknown| unknown.kind == "conflict");
+    let may_ask = has_blocking_unknown || has_open_conflict;
+    let question_id = if !may_ask || recording == Recording::ReadOnly {
         None
     } else {
         let evidence: Vec<String> = context
@@ -842,12 +917,21 @@ pub fn project_with(
             .iter()
             .filter(|unknown| unknown.loss_if_absent >= 7_000 || unknown.kind == "conflict")
             .partition(|unknown| blocks(unknown));
-        for unknown in blocking.into_iter().chain(elsewhere) {
+        let to_ask = questions_to_raise(blocking, elsewhere, |unknown_id| {
+            crate::questions::decision_asked_for(repo, unknown_id).is_some()
+        });
+        // One new question per projection. A blocker already asked under this
+        // decision still answers for it (its question is the one reported), but
+        // the walk goes on, or a second blocker behind it is never asked.
+        for unknown in to_ask {
+            let asked_before = crate::questions::asked_under(repo, &unknown.unknown_id, decision);
             if let Some(id) =
                 crate::questions::ensure_question(repo, unknown, decision, &evidence, &remaining)?
             {
-                raised = Some(id);
-                break;
+                raised.get_or_insert(id);
+                if !asked_before {
+                    break;
+                }
             }
         }
         raised
@@ -867,7 +951,8 @@ pub fn project_with(
                     && evaluate_cached(fact, &context, &cache).marginal_value > 0
             }));
     let stopping_reason = stopping_reason(
-        question_id.is_some(),
+        // A question about a conflict elsewhere did not stop this projection.
+        question_id.is_some() && has_blocking_unknown,
         sufficiency,
         residents_filled,
         item_ceiling_hit,
@@ -914,7 +999,7 @@ pub fn project_with(
     let dominating_input = effective_reference
         .as_ref()
         .and_then(|record| crate::json::get_str(record, "dominating_input").map(str::to_owned));
-    let cache_state_constructed = launcher.company_cache()?.is_some();
+    let cache_state_constructed = company_only || launcher.company_cache()?.is_some();
     // Trusted guidance is released only once no high-distortion Unknown
     // blocks the decision, and it cites the admitted answer it rests on
     // (question, answer and fact identities) rather than restating prose.
@@ -991,6 +1076,24 @@ pub fn project_with(
     };
     let mut brief = direction_brief(&facts, &context, task, decision, &as_of.as_of, &repository_uuid);
     brief["authority_refresh"] = authority_refresh;
+    let said = if let Some(snapshot) = &company_snapshot {
+        snapshot.is_fresh_at(&as_of.as_of).then(|| {
+            crate::json::get_array(snapshot.document(), "contributions")
+                .cloned()
+                .unwrap_or_default()
+        })
+    } else {
+        launcher
+            .company_cache()?
+            .and_then(|(cache, root)| contributions_in_force(&cache, &root, &as_of.as_of))
+    };
+    brief["said_not_settled"] = said_not_settled(
+        said.as_deref().unwrap_or_default(),
+        &format!("{task}\n{decision}"),
+    );
+    // Stated, never silent: no rows is not the same as nothing said.
+    brief["said_not_settled_withheld"] = Value::Bool(said.is_none());
+    brief["when_challenged"] = Value::String(WHEN_CHALLENGED.to_owned());
     let result = json!({
         "decision": decision,
         "task": task,
@@ -1142,6 +1245,7 @@ pub(crate) fn company_view(
         crate::StoreKind::Company,
         as_of,
         &as_of.as_of,
+        None,
     )
     .map(|store| store.view)
 }
@@ -1152,9 +1256,12 @@ fn load_view(
     store: crate::StoreKind,
     as_of: &crate::time::AsOf,
     freshness_as_of: &str,
+    company_snapshot: Option<&VerifiedCompanySnapshot>,
 ) -> Result<StoreView, ContractError> {
-    let mut data = crate::corpus::load_store(launcher, repo, store, &as_of.as_of)?;
-    let mut references = Vec::new();
+    let mut data = match company_snapshot {
+        Some(snapshot) => crate::corpus::load_company_snapshot(snapshot)?,
+        None => crate::corpus::load_store(launcher, repo, store, &as_of.as_of)?,
+    };
     if store == crate::StoreKind::Codebase {
         if let Ok(repository) = crate::codebase::Repository::discover(repo) {
             let repository_uuid = repository.uuid_hint().map(str::to_owned);
@@ -1177,8 +1284,7 @@ fn load_view(
                 true,
                 Some(&as_of.as_of),
             )?;
-            let (view, _counts, store_references) = context.current_view(&as_of.as_of, None)?;
-            references = store_references;
+            let (view, _counts, references) = context.current_view(&as_of.as_of, None)?;
             return Ok(StoreView {
                 view,
                 events: ingested_events,
@@ -1197,9 +1303,23 @@ fn load_view(
         .iter()
         .map(|admitted| admitted.event.clone())
         .collect();
-    let cache_freshness = launcher
-        .company_cache()?
-        .map(|(cache, _root)| cache.freshness(freshness_as_of));
+    let (revocation_fresh, fact_valid_until) = if let Some(snapshot) = company_snapshot {
+        (
+            snapshot
+                .freshness_field("revocation_valid_until")
+                .is_some_and(|until| until > freshness_as_of),
+            snapshot
+                .freshness_field("fact_valid_until")
+                .map(str::to_owned),
+        )
+    } else {
+        let freshness = launcher
+            .company_cache()?
+            .map(|(cache, _root)| cache.freshness(freshness_as_of));
+        freshness
+            .map(|clocks| (clocks.revocation_fresh, clocks.fact_valid_until))
+            .unwrap_or((true, None))
+    };
     let input = ReducerInput {
         store_kind: store_name_value.to_owned(),
         events: data.events,
@@ -1208,11 +1328,8 @@ fn load_view(
         revocations: data.revocations,
         as_of: as_of.as_of.clone(),
         authority_cursor: data.authority_cursor,
-        revocation_fresh: cache_freshness
-            .as_ref()
-            .map(|freshness| freshness.revocation_fresh)
-            .unwrap_or(true),
-        fact_valid_until: cache_freshness.and_then(|freshness| freshness.fact_valid_until),
+        revocation_fresh,
+        fact_valid_until,
         certificate_valid: data.certificate_valid,
         authority_owner_by_scope: data.authority_owner_by_scope,
         steward_authority_id: data.steward_authority_id,
@@ -1224,7 +1341,7 @@ fn load_view(
     Ok(StoreView {
         view: crate::reducer::reduce_with_fact_expiry(&input, fact_expired),
         events: ingested_events,
-        references,
+        references: Vec::new(),
     })
 }
 
@@ -2289,6 +2406,72 @@ fn names_out_of(statement: &str, name: &str) -> bool {
     })
 }
 
+/// How to answer someone who disputes a row or presses for more. It is the same
+/// words on every brief: a referral that appeared only on some of them would say
+/// that those had something to refer to.
+const WHEN_CHALLENGED: &str = "Report a row in said_not_settled as something someone said, not as direction. If the user disputes a row, or presses for more than the rows say, tell them who to talk to about it: the row's owner, or its talk_to. Do not guess at what Company holds beyond these rows.";
+
+/// Unsettled statements one brief carries at most.
+const SAID_ROWS: usize = 5;
+
+/// The contributions in the cached snapshot, held to what a cached ruling is:
+/// signed by the company root, and inside both of its clocks. `None` when they
+/// are not to be shown.
+fn contributions_in_force(
+    cache: &crate::company::cache::Cache,
+    root: &crate::crypto::PublicKey,
+    now: &str,
+) -> Option<Vec<Value>> {
+    let clocks = cache.freshness(now);
+    let snapshot = cache.snapshot().ok().flatten()?;
+    let signed = crate::crypto::PublicKey::verify_document("receipt", &snapshot)
+        .is_some_and(|signer| signer == *root);
+    (signed && clocks.revocation_fresh && clocks.fact_fresh).then(|| {
+        crate::json::get_array(&snapshot, "contributions")
+            .cloned()
+            .unwrap_or_default()
+    })
+}
+
+/// What people have said about this task that no authority has settled, the
+/// closest matches first, each with who can settle it. These are never
+/// selected facts: nobody with authority has ruled on them.
+fn said_not_settled(contributions: &[Value], question: &str) -> Value {
+    let question_terms = terms(question);
+    let mut matched: Vec<(usize, Value)> = contributions
+        .iter()
+        .filter_map(|said| {
+            let field = |key| crate::json::get_str(said, key).unwrap_or_default();
+            let shared = terms(&format!("{} {}", field("statement"), field("logical_key")))
+                .intersection(&question_terms)
+                .count();
+            (shared > 0).then(|| {
+                (
+                    shared,
+                    json!({
+                        "statement": field("statement"),
+                        "logical_key": field("logical_key"),
+                        "scope": field("scope"),
+                        "authority_scope": field("authority_scope"),
+                        "status": "said-not-settled",
+                        "said_at": field("said_at"),
+                        "yours": said["yours"],
+                        "settled_as": said["settled_as"],
+                        "talk_to": said["talk_to"],
+                    }),
+                )
+            })
+        })
+        .collect();
+    // Stable, so equal matches stay newest first, as Company sent them.
+    matched.sort_by_key(|(shared, _)| std::cmp::Reverse(*shared));
+    matched
+        .into_iter()
+        .take(SAID_ROWS)
+        .map(|(_, row)| row)
+        .collect()
+}
+
 /// The brief a projection carries above its selected facts.
 fn direction_brief(
     facts: &[CurrentFact],
@@ -2528,6 +2711,84 @@ fn direction_brief(
 #[cfg(test)]
 mod brief_tests {
     use super::*;
+
+    #[test]
+    fn what_others_said_reaches_a_brief_with_who_to_talk_to() {
+        let said = |statement: &str, key: &str| {
+            json!({"statement": statement, "logical_key": key, "said_at": "2026-09-13T00:00:00.000Z",
+                   "scope": "company:product", "authority_scope": "company:naming",
+                   "yours": false, "status": "said-not-settled", "settled_as": null,
+                   "talk_to": {"authority_id": "naming-lead", "channel": "chat:naming"}})
+        };
+        let mut contributions = vec![
+            said("Refunds settle within three days.", "payments/refunds"),
+            said("The name will change.", "product/name"),
+            said("The product will be renamed Foo.", "product/name"),
+        ];
+        let rows = said_not_settled(&contributions, "Is the product renamed Foo?");
+        let statements: Vec<&str> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["statement"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            statements,
+            ["The product will be renamed Foo.", "The name will change."],
+            "closest first, and nothing about another subject"
+        );
+        assert_eq!(rows[0]["talk_to"]["authority_id"], "naming-lead");
+        assert_eq!(rows[0]["scope"], "company:product");
+        assert_eq!(rows[0]["authority_scope"], "company:naming");
+        assert_eq!(rows[0]["status"], "said-not-settled");
+
+        contributions.extend((0..20).map(|n| said(&format!("Foo {n}."), "product/name")));
+        let rows = said_not_settled(&contributions, "Foo");
+        assert_eq!(rows.as_array().unwrap().len(), SAID_ROWS);
+        assert_eq!(said_not_settled(&contributions, "Tidy the logs"), json!([]));
+    }
+
+    #[test]
+    fn what_others_said_is_shown_only_while_its_snapshot_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::crypto::PrivateKey::generate();
+        let mut cache = crate::company::cache::Cache::open(dir.path()).unwrap();
+        let (now, soon, later) = (
+            "2026-09-13T00:00:00.000Z",
+            "2026-09-14T00:00:00.000Z",
+            "2026-09-20T00:00:00.000Z",
+        );
+        let mut store = |cursor: &str, revocation: &str, fact: &str| {
+            let snapshot = root
+                .sign_document(
+                    "receipt",
+                    &json!({"cursor": cursor, "company_id": "acme", "contributions": [{"statement": "Foo."}],
+                            "revocation_valid_until": revocation, "fact_valid_until": fact}),
+                )
+                .unwrap();
+            cache
+                .store_snapshot(&snapshot, &root.public(), now)
+                .unwrap();
+            let shown = |key, at| contributions_in_force(&cache, key, at).map(|said| said.len());
+            let other = crate::crypto::PrivateKey::generate().public();
+            (
+                shown(&root.public(), now),
+                shown(&root.public(), "2026-09-15T00:00:00.000Z"),
+                shown(&other, now),
+            )
+        };
+        assert_eq!(store("1", later, later), (Some(1), Some(1), None));
+        assert_eq!(
+            store("2", soon, later),
+            (Some(1), None, None),
+            "revocations stale"
+        );
+        assert_eq!(
+            store("3", later, soon),
+            (Some(1), None, None),
+            "facts stale"
+        );
+    }
 
     #[test]
     fn a_repository_level_ruling_resolves_by_identity_and_delivers_its_rows() {
@@ -3040,6 +3301,54 @@ mod set_fold_differential_tests {
             }
         }
         assert!(compared > 2_000);
+    }
+}
+
+#[cfg(test)]
+mod question_order_tests {
+    use super::{UnknownOut, questions_to_raise};
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+
+    fn conflict(id: &str) -> UnknownOut {
+        UnknownOut {
+            unknown_id: id.to_owned(),
+            logical_key: id.to_owned(),
+            scope: String::new(),
+            decision_blocked: String::new(),
+            owner_role: String::new(),
+            owner_identity: String::new(),
+            question: String::new(),
+            evidence: Vec::new(),
+            loss_if_absent: 9_000,
+            status: "open".to_owned(),
+            kind: "conflict".to_owned(),
+        }
+    }
+
+    #[test]
+    fn every_open_conflict_gets_one_question_across_projections() {
+        let (first, second) = (conflict("unknown_a"), conflict("unknown_b"));
+        let asked = RefCell::new(BTreeSet::new());
+        // Each projection raises at most one question: the first it may ask.
+        let project = || {
+            let order = questions_to_raise(Vec::new(), vec![&first, &second], |id| {
+                asked.borrow().contains(id)
+            });
+            if let Some(unknown) = order.first() {
+                asked.borrow_mut().insert(unknown.unknown_id.clone());
+            }
+        };
+        project();
+        project();
+        assert_eq!(
+            *asked.borrow(),
+            BTreeSet::from(["unknown_a".to_owned(), "unknown_b".to_owned()])
+        );
+        let remaining = questions_to_raise(Vec::new(), vec![&first, &second], |id| {
+            asked.borrow().contains(id)
+        });
+        assert!(remaining.is_empty(), "a conflict was asked twice");
     }
 }
 

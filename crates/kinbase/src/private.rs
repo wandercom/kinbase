@@ -53,6 +53,17 @@ fn query_log_cutoff(now: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Parse one ledger row. Kindex never says whether a person wrote a note, but
+/// an earlier adapter guessed and recorded agents' notes as `human`, so an
+/// author on a `kindex` row is that guess and is not read back.
+fn read_observation(text: &str) -> serde_json::Result<Observation> {
+    let mut observation: Observation = serde_json::from_str(text)?;
+    if observation.source_kind == "kindex" {
+        observation.provenance = "unknown".to_owned();
+    }
+    Ok(observation)
+}
+
 fn sqlite_error(context: &str) -> impl Fn(rusqlite::Error) -> ContractError + '_ {
     move |error| ContractError::internal(format!("{context}: {error}"))
 }
@@ -265,10 +276,20 @@ impl PrivateStore {
             )
             .map_err(sqlite_error("quarantine schema"))?;
         if !has_identity {
+            // Two processes opening a fresh store both see no column; the
+            // second ALTER then failed "duplicate column name" and ended a
+            // concurrent checkpoint with RUN_INTEGRITY_FAILED. Losing that
+            // race is success: the column exists.
+            match self
+                .connection
+                .execute_batch("ALTER TABLE quarantine ADD COLUMN identity TEXT;")
+            {
+                Err(error) if error.to_string().contains("duplicate column name") => {}
+                added => added.map_err(sqlite_error("quarantine identity"))?,
+            }
             self.connection
                 .execute_batch(
-                    "ALTER TABLE quarantine ADD COLUMN identity TEXT;
-                     CREATE UNIQUE INDEX IF NOT EXISTS quarantine_identity ON quarantine(identity);",
+                    "CREATE UNIQUE INDEX IF NOT EXISTS quarantine_identity ON quarantine(identity);",
                 )
                 .map_err(sqlite_error("quarantine identity"))?;
         }
@@ -363,7 +384,7 @@ impl PrivateStore {
             .map_err(sqlite_error("read observation"))?;
         record
             .map(|text| {
-                serde_json::from_str(&text)
+                read_observation(&text)
                     .map_err(|error| ContractError::internal(crate::json::serde_error_text(&error)))
             })
             .transpose()
@@ -519,7 +540,7 @@ impl PrivateStore {
             // the entire read instead meant five empty rows out of 1,297 hid every
             // other observation from every caller. The skip is counted and
             // reported, as every sibling reader's is.
-            let Ok(mut observation) = serde_json::from_str::<Observation>(&text) else {
+            let Ok(mut observation) = read_observation(&text) else {
                 skipped.push(
                     position,
                     text.len(),
@@ -603,7 +624,7 @@ impl PrivateStore {
         let mut output = Vec::with_capacity(rows.len());
         let mut skipped = crate::output::Skipped::default();
         for (position, (cursor, (text, lifecycle))) in rows.into_iter().enumerate() {
-            let Ok(mut observation) = serde_json::from_str::<Observation>(&text) else {
+            let Ok(mut observation) = read_observation(&text) else {
                 skipped.push(
                     position,
                     text.len(),
@@ -673,7 +694,7 @@ impl PrivateStore {
         for (position, row) in rows.enumerate() {
             let (text, lifecycle) = row.map_err(sqlite_error("row"))?;
             // Same disposition as `all_observations`: skip, and say so.
-            let mut observation: Observation = match serde_json::from_str(&text) {
+            let mut observation = match read_observation(&text) {
                 Ok(observation) => observation,
                 Err(_) => {
                     skipped.push(position, text.len(), "not a readable observation");

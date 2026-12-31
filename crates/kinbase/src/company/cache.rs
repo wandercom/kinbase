@@ -25,6 +25,57 @@ pub struct Cache {
     pub state: CacheState,
 }
 
+/// Company-wide content and its signed clocks, captured from one cache read.
+pub(crate) struct VerifiedCompanySnapshot {
+    document: Value,
+    freshness_receipt: Option<Value>,
+}
+
+impl VerifiedCompanySnapshot {
+    pub(crate) fn document(&self) -> &Value {
+        &self.document
+    }
+
+    pub(crate) fn freshness_field(&self, key: &str) -> Option<&str> {
+        crate::json::get_str(
+            self.freshness_receipt.as_ref().unwrap_or(&self.document),
+            key,
+        )
+    }
+
+    pub(crate) fn is_fresh_at(&self, now: &str) -> bool {
+        ["revocation_valid_until", "fact_valid_until"]
+            .into_iter()
+            .all(|key| self.freshness_field(key).is_some_and(|until| until > now))
+    }
+
+    pub(crate) fn known_digest(&self) -> Option<&str> {
+        crate::json::get_str(&self.document, "content_digest")
+            .filter(|digest| is_content_digest(digest))
+    }
+
+    pub(crate) fn fact_documents(&self) -> Vec<Value> {
+        snapshot_fact_documents_at(
+            &self.document,
+            self.freshness_field("cursor").unwrap_or("0"),
+        )
+    }
+
+    fn matches_receipt(&self, receipt: &Value) -> bool {
+        let field = |key| crate::json::get_str(receipt, key);
+        let known = self.known_digest();
+        field("schema") == Some(super::server::SNAPSHOT_UNCHANGED_SCHEMA)
+            && field("facts_scope") == Some("")
+            && field("company_id") == crate::json::get_str(&self.document, "company_id")
+            && known.is_some()
+            && field("content_digest") == known
+            && crate::reducer::cursor_order(
+                field("cursor").unwrap_or("0"),
+                self.freshness_field("cursor").unwrap_or("0"),
+            ) != std::cmp::Ordering::Less
+    }
+}
+
 /// Meta key prefix for a certificate a Company snapshot published for a UUID
 /// already pinned to another.
 const SNAPSHOT_CLAIM_PREFIX: &str = "certificate_snapshot_claim:";
@@ -308,20 +359,7 @@ impl Cache {
         root: &PublicKey,
         noun: &str,
     ) -> Result<(), ContractError> {
-        let signer = PublicKey::verify_document("receipt", document).ok_or_else(|| {
-            ContractError::integrity(
-                "SIGNATURE_INVALID",
-                format!("{noun} signature failed"),
-                "Quarantine the snapshot and contact the Company steward.",
-            )
-        })?;
-        if signer != *root {
-            return Err(ContractError::integrity(
-                "SIGNATURE_INVALID",
-                format!("{noun} is not signed by the configured root"),
-                "Verify the root public key.",
-            ));
-        }
+        verify_company_answer(document, root, noun)?;
         let cursor = crate::json::get_str(document, "cursor").unwrap_or("0");
         // One cache belongs to one Company: a snapshot naming another is
         // refused before its cursor is compared with this one's.
@@ -379,6 +417,16 @@ impl Cache {
         root: &PublicKey,
         now: &str,
     ) -> Result<(), ContractError> {
+        self.store_unchanged_with_scope(receipt, root, now, false)
+    }
+
+    pub(crate) fn store_unchanged_with_scope(
+        &mut self,
+        receipt: &Value,
+        root: &PublicKey,
+        now: &str,
+        company_wide: bool,
+    ) -> Result<(), ContractError> {
         if crate::json::get_str(receipt, "schema")
             != Some(crate::company::server::SNAPSHOT_UNCHANGED_SCHEMA)
         {
@@ -395,11 +443,17 @@ impl Cache {
             // neither renew content this cache no longer holds nor move the
             // high-water mark backwards.
             cache.admit_company_answer(receipt, root, "unchanged receipt")?;
-            let held = cache.known_content_digest(
-                crate::json::get_str(receipt, "facts_scope").unwrap_or_default(),
-            );
-            if held.is_none() || held.as_deref() != crate::json::get_str(receipt, "content_digest")
-            {
+            let matches = if company_wide {
+                // Recheck the held bytes under the same lock as the renewal.
+                cache
+                    .verified_company_snapshot(root)
+                    .is_ok_and(|snapshot| snapshot.is_some_and(|held| held.matches_receipt(receipt)))
+            } else {
+                let scope = crate::json::get_str(receipt, "facts_scope").unwrap_or_default();
+                let held = cache.known_content_digest(scope);
+                held.is_some() && held.as_deref() == crate::json::get_str(receipt, "content_digest")
+            };
+            if !matches {
                 return Err(ContractError::integrity(
                     "DIGEST_MISMATCH",
                     "the unchanged receipt vouches for content or a scope this cache does not hold",
@@ -466,6 +520,57 @@ impl Cache {
     /// snapshot, and `None` when no snapshot has recorded one.
     pub fn facts_scope(&self) -> Option<String> {
         self.meta("facts_scope")
+    }
+
+    /// The brief consumes this document directly. Read the receipt beside it
+    /// in one SQLite statement so a concurrent refresh cannot mix generations.
+    pub(crate) fn verified_company_snapshot(
+        &self,
+        root: &PublicKey,
+    ) -> Result<Option<VerifiedCompanySnapshot>, ContractError> {
+        let Some(connection) = &self.connection else {
+            return Ok(None);
+        };
+        let row: Option<(Vec<u8>, Option<String>)> = connection
+            .query_row(
+                "SELECT bytes, (SELECT value FROM meta WHERE key='freshness_receipt')
+                 FROM snapshot WHERE id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(sqlite_error("read Company snapshot"))?;
+        let Some((bytes, receipt)) = row else {
+            return Ok(None);
+        };
+        let document = parse_cached_company_answer(&bytes, "snapshot")?;
+        verify_company_answer(&document, root, "cached Company snapshot")?;
+        if crate::json::get_str(&document, "schema") != Some("kinbase-snapshot/1")
+            || crate::json::get_str(&document, "facts_scope") != Some("")
+        {
+            return Err(ContractError::degraded(
+                "CACHE_EXPIRED",
+                "cached Company snapshot does not cover a Company-wide read",
+                "Restore the Company connection and retry to fetch a Company-wide snapshot.",
+            ));
+        }
+        let mut snapshot = VerifiedCompanySnapshot {
+            document,
+            freshness_receipt: None,
+        };
+        if let Some(text) = receipt.filter(|text| !text.is_empty()) {
+            let receipt = parse_cached_company_answer(text.as_bytes(), "freshness receipt")?;
+            verify_company_answer(&receipt, root, "cached Company freshness receipt")?;
+            if !snapshot.matches_receipt(&receipt) {
+                return Err(ContractError::integrity(
+                    "DIGEST_MISMATCH",
+                    "cached Company freshness receipt does not match the snapshot",
+                    "Refresh to fetch a full Company-wide snapshot.",
+                ));
+            }
+            snapshot.freshness_receipt = Some(receipt);
+        }
+        Ok(Some(snapshot))
     }
 
     pub fn snapshot(&self) -> Result<Option<Value>, ContractError> {
@@ -861,6 +966,38 @@ impl Cache {
             })
             .unwrap_or_default()
     }
+}
+
+fn parse_cached_company_answer(bytes: &[u8], noun: &str) -> Result<Value, ContractError> {
+    crate::json::parse_strict_value(bytes).map_err(|_| {
+        ContractError::integrity(
+            "DIGEST_MISMATCH",
+            format!("cached Company {noun} is corrupt"),
+            "Refresh to fetch a full Company-wide snapshot.",
+        )
+    })
+}
+
+fn verify_company_answer(
+    document: &Value,
+    root: &PublicKey,
+    noun: &str,
+) -> Result<(), ContractError> {
+    let signer = PublicKey::verify_document("receipt", document).ok_or_else(|| {
+        ContractError::integrity(
+            "SIGNATURE_INVALID",
+            format!("{noun} signature failed"),
+            "Quarantine the snapshot and contact the Company steward.",
+        )
+    })?;
+    if signer != *root {
+        return Err(ContractError::integrity(
+            "SIGNATURE_INVALID",
+            format!("{noun} is not signed by the configured root"),
+            "Verify the root public key.",
+        ));
+    }
+    Ok(())
 }
 
 /// A SHA-256 content digest as Company signs it: 64 lowercase hex characters.

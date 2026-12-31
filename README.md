@@ -79,10 +79,11 @@ where it is not.
 
 ## Company gateway reads
 
-`kinbase ask 'PLAT-4880 CLI proof clock'` returns a compact Company-only brief,
-with RULINGS, OWNERSHIP and PAST WORK, plus projection state and Unknowns. It works from any directory without Git,
-`.kin`, a repository certificate or a recorded proof clock. It records no question,
-query log or proof clock. Add `--json` for one compact JSON line, or
+`kinbase ask 'What is our policy for schema changes?'` returns a compact
+Company-only brief with RULINGS, OWNERSHIP and PAST WORK, plus projection state
+and Unknowns. It works from any directory without Git, `.kin`, a repository
+certificate or a recorded proof clock. It records no question, query log or
+proof clock. Add `--json` for one compact JSON line, or
 `--as-of 2026-11-09T12:00:00.000Z` for an explicit reducer and freshness instant.
 Otherwise it reduces at the verified authority snapshot's signed `issued_at`,
 while cache freshness is judged at the wall proof clock. Facts retain standing
@@ -98,6 +99,7 @@ data_root = "/private/example/kindex"
 
 [company]
 url = "https://knowledge.example.com"
+allow_non_loopback = true
 facts_token_file = "/private/example/kinbase/facts.token"
 client_key_file = "/private/example/kinbase/client.key"
 cache_root = "/private/example/kinbase/cache"
@@ -105,15 +107,14 @@ root_public_key_file = "/private/example/kinbase/company-root.pub"
 gateway_api_key_file = "/private/example/kinbase/gateway.key"
 ```
 
-`facts_token_file` grants Company fact scopes; `client_key_file` signs and binds
-requests; `cache_root` holds verified snapshots. `root_public_key_file` is the
-Company store's root public key file, required to verify responses. Obtain it
-from the store operator or run `wan-kinbase-setup`, which writes the key file;
-Kinbase has no compiled-in production
-root key. `gateway_api_key_file` holds the gateway credential. As an alternative,
-configure `oidc_issuer` and `oidc_client_id` (and, when needed,
-`oidc_client_secret_file`) and run `kinbase auth login`. Use one gateway credential
-method. All file paths above are illustrative absolute paths.
+`allow_non_loopback = true` opts in to a remote Company endpoint. Use the
+gateway URL and Company root public key file supplied by your store operator.
+`facts_token_file` grants Company fact scopes, `client_key_file` signs and binds
+requests, and `cache_root` holds verified snapshots. `gateway_api_key_file` holds
+the gateway credential. For OIDC, replace that entry with `oidc_issuer` and
+`oidc_client_id` (and, when needed, `oidc_client_secret_file`) and run
+`kinbase auth login`. Replace the illustrative file paths with absolute paths
+and run `kinbase doctor --json` to check the launcher configuration.
 
 ## Personal recall through Kindex (test-only build feature)
 
@@ -285,6 +286,54 @@ Enabling it changes the content identity of records that held a secret: the next
 `ingest` sees them as changed and records the masked text.
 
 This is the same `secret_mask` behaviour Kindex and signet-eval implement.
+
+## Native Stop hooks
+
+Codex and Claude Code expect a native hook response on stdout. Kinbase's
+native `Stop` checkpoints the session without sending a response. Diagnostics
+go to stderr, and the exit status still reports the checkpoint outcome.
+The length-prefixed evidence envelope described in
+[architecture §9](spec/architecture.md#9-host-lifecycle-and-permission-contract)
+is available in the explicit `--json` checkpoint receipt.
+
+## Released binary quickstart
+
+For a supported platform, a source build is not required. The
+[v0.1.2 release](https://github.com/wandercom/kinbase/releases/tag/v0.1.2)
+publishes a tar archive and a matching SHA-256 checksum for macOS ARM64
+(Apple silicon) and Linux x86-64. Other architectures can use the source
+build below; do not substitute a binary built for a different architecture.
+
+Download the matching archive and its `.sha256` file from that release into
+an empty scratch directory. For macOS ARM64, verify the checksum before
+extracting and inspect the binary without installing it globally:
+
+```sh
+shasum -a 256 -c kinbase-aarch64-apple-darwin.tar.gz.sha256 &&
+  tar -xzf kinbase-aarch64-apple-darwin.tar.gz &&
+  ./kinbase --version &&
+  ./kinbase --help
+```
+
+The v0.1.2 Linux x86-64 binary is dynamically linked and requires glibc 2.39
+(or newer), as recorded in the published ELF version requirements. Systems
+with older glibc should use the source build below if their local build
+prerequisites are met. The corresponding filenames and checksum command are:
+
+```sh
+sha256sum -c kinbase-x86_64-unknown-linux-gnu.tar.gz.sha256 &&
+  tar -xzf kinbase-x86_64-unknown-linux-gnu.tar.gz &&
+  ./kinbase --version &&
+  ./kinbase --help
+```
+
+Stop if checksum verification fails. The v0.1.2 binary should report
+`kinbase 0.1.2`. These two inspection commands only display version and help;
+they do not configure a store, ingest data or establish access. The Apple
+silicon artifact and these inspection commands have been verified directly
+against the published release; the Linux requirement was inspected statically,
+not by running the Linux binary. Use the existing source build instructions
+for a development checkout.
 
 ## Building and running
 

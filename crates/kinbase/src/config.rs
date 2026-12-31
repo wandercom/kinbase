@@ -119,6 +119,7 @@ pub struct ClassifierConfig {
 pub struct HostsConfig {
     pub codex_version: String,
     pub claude_version: String,
+    pub grok_version: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -235,6 +236,7 @@ pub struct SharedClassifier {
 pub struct SharedHosts {
     pub codex_version: String,
     pub claude_version: String,
+    pub grok_version: String,
 }
 
 impl SharedCompanyAccess {
@@ -669,10 +671,9 @@ pub fn parse_user_config(path: &Path, text: &str) -> Result<UserConfig, Contract
                             "CONFIG_INVARIANT",
                             error.message,
                             concat!(
-                                "Set company.root_public_key_file to the Company store's root ",
-                                "public key file; see README.md#company-gateway-reads for the ",
-                                "gateway [company] keys. Obtain the file from the store operator ",
-                                "or run wan-kinbase-setup, which writes it.",
+                                "Set company.root_public_key_file to the absolute path of the ",
+                                "Company root public key file supplied by your store operator. ",
+                                "See README.md#company-gateway-reads for the gateway configuration.",
                             ),
                         )
                     })?,
@@ -793,15 +794,17 @@ pub fn parse_user_config(path: &Path, text: &str) -> Result<UserConfig, Contract
         None => HostsConfig {
             codex_version: ">=0.0.0".to_owned(),
             claude_version: ">=0.0.0".to_owned(),
+            grok_version: ">=0.0.0".to_owned(),
         },
         Some(value) => {
             let section = value
                 .as_table()
                 .ok_or_else(|| config_error("[hosts] must be a table"))?;
-            closed_keys(section, &["codex_version", "claude_version"], "[hosts]")?;
+            closed_keys(section, &["codex_version", "claude_version", "grok_version"], "[hosts]")?;
             HostsConfig {
                 codex_version: host_version_range(section, "codex_version")?,
                 claude_version: host_version_range(section, "claude_version")?,
+                grok_version: host_version_range(section, "grok_version")?,
             }
         }
     };
@@ -1142,6 +1145,7 @@ impl UserConfig {
             hosts: SharedHosts {
                 codex_version: self.hosts.codex_version.clone(),
                 claude_version: self.hosts.claude_version.clone(),
+                grok_version: self.hosts.grok_version.clone(),
             },
             canary_digests,
             forbidden_identifier_digests,
@@ -1182,6 +1186,7 @@ pub fn codebase_only_shared() -> SharedConfig {
         hosts: SharedHosts {
             codex_version: ">=0.0.0".to_owned(),
             claude_version: ">=0.0.0".to_owned(),
+            grok_version: ">=0.0.0".to_owned(),
         },
         canary_digests: Vec::new(),
         forbidden_identifier_digests: Vec::new(),

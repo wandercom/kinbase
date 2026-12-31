@@ -67,7 +67,21 @@ fn world(temp: &TempDir) -> World {
 }
 
 fn kinbase(world: &World, args: &[&str], envs: &[(&str, &Path)], stdin: &[u8]) -> Output {
+    kinbase_inheriting(world, args, envs, stdin, None)
+}
+
+/// [`kinbase`], with `inherit` open as descriptor 9 in the child, the way a
+/// host leaks one into its hook.
+fn kinbase_inheriting(
+    world: &World,
+    args: &[&str],
+    envs: &[(&str, &Path)],
+    stdin: &[u8],
+    inherit: Option<&Path>,
+) -> Output {
     use std::io::Write as _;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
     let path = format!(
         "{}:{}",
         world.bin.display(),
@@ -82,6 +96,7 @@ fn kinbase(world: &World, args: &[&str], envs: &[(&str, &Path)], stdin: &[u8]) -
         .env("XDG_STATE_HOME", world.home.join(".state"))
         .env("PATH", path)
         .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .env_remove("CODEX_HOME")
         .env_remove("KINBASE_COMPANY_URL")
         .stdin(Stdio::piped())
@@ -89,6 +104,25 @@ fn kinbase(world: &World, args: &[&str], envs: &[(&str, &Path)], stdin: &[u8]) -
         .stderr(Stdio::piped());
     for (key, value) in envs {
         command.env(key, value);
+    }
+    let leaked = inherit.map(|path| fs::File::open(path).expect("open leaked descriptor"));
+    if let Some(source) = leaked.as_ref().map(AsRawFd::as_raw_fd) {
+        // SAFETY: dup2 and fcntl are async-signal-safe. Descriptor 9 ends up
+        // without close-on-exec, so the child inherits it; when the file
+        // already is 9, dup2 is a no-op and the flag is cleared directly.
+        unsafe {
+            command.pre_exec(move || {
+                let result = if source == 9 {
+                    libc::fcntl(9, libc::F_SETFD, 0)
+                } else {
+                    libc::dup2(source, 9)
+                };
+                if result < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
     let mut child = command.spawn_alone().expect("spawn kinbase");
     child
@@ -251,6 +285,23 @@ fn a_prompt_reaches_the_sessions_checkpoint() {
 
     let mut stop = base.clone();
     stop["hook_event_name"] = json!("Stop");
+    // With work waiting, a Stop the host fired again still leaves it alone.
+    for (host, flag) in [("claude", "stop_hook_active"), ("grok", "stopHookActive")] {
+        let mut again = stop.clone();
+        again[flag] = json!(true);
+        let output = kinbase(
+            &world,
+            &["hooks", "dispatch", host, "Stop", "--json"],
+            &[],
+            again.to_string().as_bytes(),
+        );
+        assert!(output.status.success(), "{host}");
+        assert!(
+            output.stdout.is_empty(),
+            "{host}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
     let receipt = ok(&kinbase(
         &world,
         &["hooks", "dispatch", "claude", "Stop", "--json"],
@@ -262,6 +313,175 @@ fn a_prompt_reaches_the_sessions_checkpoint() {
         receipt["atom_count"].as_u64().unwrap_or(0) >= 1,
         "{receipt}"
     );
+}
+
+#[test]
+fn a_turn_the_harness_wrote_is_not_recorded_as_a_prompt() {
+    // Claude Code sends a subagent's hand-back through UserPromptSubmit. Each
+    // sentence of the report used to become a Personal claim.
+    let temp = TempDir::new().expect("tempdir");
+    let world = world(&temp);
+    let prompt = json!({
+        "session_id": "host-session-16",
+        "cwd": world.repo.display().to_string(),
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n\
+                   <result>Nothing is merged. The revoked-identity test then failed.</result>\n\
+                   </task-notification>"
+    });
+    let output = kinbase(
+        &world,
+        &["hooks", "dispatch", "claude", "UserPromptSubmit"],
+        &[],
+        prompt.to_string().as_bytes(),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let queued = fs::read_dir(pending_dir(&world))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(queued, 0, "nothing was queued");
+    for ledger in [
+        "observations.jsonl",
+        "session-events.jsonl",
+        "atoms.jsonl",
+        "candidates.jsonl",
+    ] {
+        let lines = fs::read_to_string(world.personal.join(ledger))
+            .map(|text| text.lines().count())
+            .unwrap_or(0);
+        assert_eq!(lines, 0, "{ledger}");
+    }
+}
+
+#[test]
+fn a_prompt_given_to_a_headless_claude_is_not_recorded() {
+    // `claude -p` takes its prompt from the program that started it. Another
+    // tool's briefing became the person's constraints this way.
+    let temp = TempDir::new().expect("tempdir");
+    let world = world(&temp);
+    let prompt = json!({
+        "session_id": "host-session-18",
+        "cwd": world.repo.display().to_string(),
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "System instructions: You are an interviewer. You must never write code."
+    });
+    let output = kinbase(
+        &world,
+        &["hooks", "dispatch", "claude", "UserPromptSubmit"],
+        &[("CLAUDE_CODE_ENTRYPOINT", Path::new("sdk-cli"))],
+        prompt.to_string().as_bytes(),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let queued = fs::read_dir(pending_dir(&world))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(queued, 0, "nothing was queued");
+    for ledger in ["observations.jsonl", "session-events.jsonl", "atoms.jsonl"] {
+        let lines = fs::read_to_string(world.personal.join(ledger))
+            .map(|text| text.lines().count())
+            .unwrap_or(0);
+        assert_eq!(lines, 0, "{ledger}");
+    }
+}
+
+#[test]
+fn a_prompt_in_grok_build_is_recorded_as_grok_builds() {
+    // Grok Build runs its own hooks and those in Claude Code's settings. Each
+    // prompt is one record under its own name, and a subagent's is none.
+    let temp = TempDir::new().expect("tempdir");
+    let world = world(&temp);
+    let session = "host-session-19";
+    let prompt = |text: &str, more: Value| {
+        let mut envelope = json!({
+            "hookEventName": "user_prompt_submit",
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": session,
+            "cwd": world.repo.display().to_string(),
+            "prompt": text
+        });
+        envelope
+            .as_object_mut()
+            .expect("object")
+            .extend(more.as_object().expect("object").clone());
+        for host in ["grok", "claude"] {
+            let output = kinbase(
+                &world,
+                &["hooks", "dispatch", host, "UserPromptSubmit"],
+                &[("GROK_SESSION_ID", Path::new(session))],
+                envelope.to_string().as_bytes(),
+            );
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    };
+    prompt(
+        "Explore the parser. We must never write code.",
+        json!({"subagentType": "explore"}),
+    );
+    prompt("We decided to keep the retry budget at three.", json!({}));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let waiting = |name: std::ffi::OsString| !name.to_string_lossy().ends_with(".done");
+    while fs::read_dir(pending_dir(&world))
+        .is_ok_and(|mut entries| entries.any(|entry| waiting(entry.expect("entry").file_name())))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the worker never finished"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let observed =
+        fs::read_to_string(world.personal.join("observations.jsonl")).expect("observations");
+    let rows: Vec<Value> = observed
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("row"))
+        .collect();
+    assert_eq!(rows.len(), 1, "{observed}");
+    assert_eq!(rows[0]["source_kind"], "grok_jsonl");
+}
+
+#[test]
+fn a_prompt_that_only_begins_like_a_harness_frame_is_recorded() {
+    let temp = TempDir::new().expect("tempdir");
+    let world = world(&temp);
+    let prompt = json!({
+        "session_id": "host-session-17",
+        "cwd": world.repo.display().to_string(),
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "The coordinator sent a message yesterday, but I decided to keep the retries bounded."
+    });
+    let output = kinbase(
+        &world,
+        &["hooks", "dispatch", "claude", "UserPromptSubmit"],
+        &[],
+        prompt.to_string().as_bytes(),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !fs::read_to_string(world.personal.join("observations.jsonl"))
+        .is_ok_and(|text| text.contains("\"source_identity\":\"session:host-session-17\""))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the person's prompt was never recorded"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 #[test]
@@ -327,6 +547,83 @@ fn the_same_prompt_seen_again_adds_no_record() {
     assert_eq!(counts(), first, "{ledgers:?}");
 }
 
+#[test]
+fn the_transcript_copy_of_a_hook_prompt_is_the_same_message() {
+    // The hook captured the prompt and the transcript then named it again
+    // under the host's own id: each minted its own candidates and receipts,
+    // so a Stop returned both sets (V-9 parity).
+    let temp = TempDir::new().expect("tempdir");
+    let world = world(&temp);
+    let text = "We decided to keep the retry budget at three attempts.";
+    let prompt = json!({
+        "session_id": "host-session-15",
+        "cwd": world.repo.display().to_string(),
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": text
+    });
+    assert!(
+        kinbase(
+            &world,
+            &["hooks", "dispatch", "claude", "UserPromptSubmit"],
+            &[],
+            prompt.to_string().as_bytes(),
+        )
+        .status
+        .success()
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while fs::read_dir(pending_dir(&world))
+        .map(|mut entries| entries.next().is_some())
+        .unwrap_or(false)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the worker never finished"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // One observation, and with it one set of atoms and candidates.
+    let observations = || {
+        fs::read_to_string(world.personal.join("observations.jsonl"))
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    };
+    let before = observations();
+    assert_eq!(before, 1, "the prompt was observed");
+    // The transcript carries the prompt again and an assistant turn that
+    // echoes it word for word; the echo is a turn of its own.
+    let transcript = temp.path().join("transcript.jsonl");
+    let line = |id: &str, role: &str| {
+        json!({"id": id, "role": role, "text": text,
+               "observed_at": chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+               "source_kind": "claude_jsonl"})
+        .to_string()
+    };
+    fs::write(
+        &transcript,
+        format!(
+            "{}\n{}\n",
+            line("host-native-1", "user"),
+            line("host-native-2", "assistant")
+        ),
+    )
+    .expect("transcript");
+    let observed = ok(&kinbase(
+        &world,
+        &[
+            "session",
+            "observe",
+            "host-session-15",
+            "--event",
+            transcript.to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+        b"",
+    ));
+    assert_eq!(observations(), before + 1, "{observed}");
+}
+
 fn pending_dir(world: &World) -> PathBuf {
     world.personal.join("pending-observations")
 }
@@ -368,6 +665,205 @@ fn prompt_record(text: &str) -> String {
                "observed_at": chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
                "source_kind": "claude_jsonl"})
     )
+}
+
+#[test]
+fn a_prompt_its_worker_has_just_taken_is_not_lost() {
+    // A worker with no id yet is judged by when it took the prompt, not by how
+    // long the prompt had waited for it.
+    let temp = TempDir::new().expect("tempdir");
+    let world = world(&temp);
+    let event = queue_entry(
+        &world,
+        "taken",
+        "host-session-20",
+        &prompt_record("We chose to keep three retries."),
+        121,
+        121,
+    );
+    let working = event.with_file_name("taken.working.jsonl");
+    fs::rename(&event, &working).expect("taken");
+    let stop = json!({"session_id": "host-session-20", "cwd": world.repo.display().to_string(),
+                      "hook_event_name": "Stop"});
+    kinbase(
+        &world,
+        &["hooks", "dispatch", "claude", "Stop", "--json"],
+        &[],
+        stop.to_string().as_bytes(),
+    );
+    assert!(working.exists() && !event.exists(), "it was queued again");
+}
+
+#[test]
+fn both_hooks_of_grok_build_queue_a_prompt_once() {
+    let temp = TempDir::new().expect("tempdir");
+    let world = world(&temp);
+    let session = "host-session-21";
+    let prompt = json!({
+        "hookEventName": "user_prompt_submit",
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": session,
+        "cwd": world.repo.display().to_string(),
+        "id": "evt-21",
+        "prompt": "We decided to keep the retry budget at three."
+    });
+    // The first hook's worker has it.
+    let token = &kinbase::hash::sha256_text(&format!("{session}\0evt-21"))[..24];
+    let event = queue_entry(
+        &world,
+        token,
+        session,
+        &prompt_record("the same prompt"),
+        0,
+        0,
+    );
+    fs::rename(
+        &event,
+        event.with_file_name(format!("{token}.working.jsonl")),
+    )
+    .expect("taken");
+    let output = kinbase(
+        &world,
+        &["hooks", "dispatch", "claude", "UserPromptSubmit"],
+        &[("GROK_SESSION_ID", Path::new(session))],
+        prompt.to_string().as_bytes(),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let queued: Vec<String> = fs::read_dir(pending_dir(&world))
+        .expect("pending")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .into_string()
+                .expect("name")
+        })
+        .filter(|name| name.ends_with(".jsonl"))
+        .collect();
+    assert_eq!(queued, [format!("{token}.working.jsonl")]);
+}
+
+#[test]
+fn a_hook_of_grok_build_that_comes_late_does_not_queue_the_prompt_again() {
+    let temp = TempDir::new().expect("tempdir");
+    let world = world(&temp);
+    let session = "host-session-22";
+    let prompt = json!({
+        "hookEventName": "user_prompt_submit",
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": session,
+        "cwd": world.repo.display().to_string(),
+        "id": "evt-22",
+        "prompt": "We decided to keep the retry budget at three."
+    });
+    let hook = |host: &str| {
+        let output = kinbase(
+            &world,
+            &["hooks", "dispatch", host, "UserPromptSubmit"],
+            &[("GROK_SESSION_ID", Path::new(session))],
+            prompt.to_string().as_bytes(),
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let left = || {
+        let mut names: Vec<String> = fs::read_dir(pending_dir(&world))
+            .expect("pending")
+            .map(|entry| {
+                let name = entry.expect("entry").file_name();
+                name.into_string().expect("name")
+            })
+            .collect();
+        names.sort();
+        names
+    };
+    let token = &kinbase::hash::sha256_text(&format!("{session}\0evt-22"))[..24];
+    let receipt = vec![format!("{token}.done")];
+    hook("grok");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while left() != receipt {
+        assert!(std::time::Instant::now() < deadline, "{:?}", left());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    hook("claude");
+    assert_eq!(left(), receipt);
+    // The receipt says nothing, and goes when a prompt would.
+    let path = pending_dir(&world).join(&receipt[0]);
+    assert_eq!(fs::metadata(&path).expect("receipt").len(), 0);
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.set_modified(old))
+        .expect("aged");
+    let stop = json!({"session_id": session, "cwd": world.repo.display().to_string(),
+                      "hook_event_name": "Stop"});
+    kinbase(
+        &world,
+        &["hooks", "dispatch", "claude", "Stop", "--json"],
+        &[],
+        stop.to_string().as_bytes(),
+    );
+    assert_eq!(left(), Vec::<String>::new());
+}
+
+#[test]
+fn a_settled_prompt_is_not_worked_again_when_its_removal_was_cut_short() {
+    let temp = TempDir::new().expect("tempdir");
+    let world = world(&temp);
+    let session = "host-session-23";
+    let queue = |name: &str| {
+        let event = queue_entry(
+            &world,
+            name,
+            session,
+            &prompt_record("We chose to keep three retries."),
+            121,
+            121,
+        );
+        fs::write(event.with_file_name(format!("{name}.done")), "").expect("receipt");
+        event
+    };
+    let left = || {
+        let mut names: Vec<_> = fs::read_dir(pending_dir(&world))
+            .expect("pending")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    // The process ended before it removed the prompt a worker had, or one
+    // still in the queue: the sweep ends the removal.
+    let worked = queue("worked");
+    fs::rename(&worked, worked.with_file_name("worked.working.jsonl")).expect("taken");
+    queue("waiting");
+    let stop = json!({"session_id": session, "cwd": world.repo.display().to_string(),
+                      "hook_event_name": "Stop"});
+    kinbase(
+        &world,
+        &["hooks", "dispatch", "claude", "Stop", "--json"],
+        &[],
+        stop.to_string().as_bytes(),
+    );
+    assert_eq!(left(), ["waiting.done", "worked.done"]);
+    // A worker that was started for it takes nothing.
+    let claimed = queue("claimed").display().to_string();
+    let output = kinbase(
+        &world,
+        &["session", "observe", session, "--consume", "--json", "--event", &claimed],
+        &[],
+        b"",
+    );
+    assert!(output.status.success());
+    assert_eq!(left(), ["claimed.done", "waiting.done", "worked.done"]);
+    assert!(!world.personal.join("observations.jsonl").exists());
 }
 
 #[test]
@@ -713,4 +1209,58 @@ fn a_precompact_checkpoints_the_session_and_allows_the_compaction() {
     // already hold, so it is not recorded.
     assert_eq!(receipt["checkpoint_recorded"], false, "{receipt}");
     assert!(!world.personal.join("session-checkpoints.jsonl").exists());
+}
+
+/// A Codex PreToolUse dispatch with `inherit` leaked into it.
+fn dispatch_with_inherited(world: &World, inherit: &Path) -> Output {
+    let envelope = json!({
+        "session_id": "host-session-leak",
+        "cwd": world.repo.display().to_string(),
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {}
+    });
+    kinbase_inheriting(
+        world,
+        &["hooks", "dispatch", "codex", "PreToolUse"],
+        &[],
+        envelope.to_string().as_bytes(),
+        Some(inherit),
+    )
+}
+
+#[test]
+fn a_descriptor_the_host_leaked_does_not_fail_the_hook() {
+    let temp = TempDir::new().expect("tempdir");
+    let world = world(&temp);
+    let stray = temp.path().join("host-pipe-stand-in");
+    fs::write(&stray, b"").expect("stray file");
+    let output = dispatch_with_inherited(&world, &stray);
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains(r#"{"kinbase":"closed_inherited_descriptors","descriptors":[9]}"#),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success(),
+        "exit {:?}: {} {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn a_leaked_personal_descriptor_still_fails_the_hook() {
+    let temp = TempDir::new().expect("tempdir");
+    let world = world(&temp);
+    let output = dispatch_with_inherited(&world, &world.personal);
+    assert_eq!(
+        output.status.code(),
+        Some(4),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Personal root"));
 }
