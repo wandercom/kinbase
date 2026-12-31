@@ -163,6 +163,23 @@ fn each_register_entry_leads_to_its_own_amendment_with_its_own_status() {
     assert_eq!(seen.len(), 9, "incomplete amendment register: {seen:?}");
 }
 
+// #104 D1-D3: comments can hide a name, a claim or even a whole link.
+// Remove them before finding bullets, sentences and reference definitions.
+fn overview() -> String {
+    let page = fs::read_to_string(root().join(OVERVIEW)).unwrap();
+    let mut rest = page.as_str();
+    let mut content = String::new();
+    while let Some((before, comment)) = rest.split_once("<!--") {
+        content.push_str(before);
+        rest = comment
+            .split_once("-->")
+            .expect("unclosed overview comment")
+            .1;
+    }
+    content.push_str(rest);
+    content
+}
+
 fn bullets(page: &str) -> impl Iterator<Item = &str> {
     page.split("\n\n")
         .filter_map(|block| block.strip_prefix("- "))
@@ -177,7 +194,7 @@ fn proposed(sentence: &str) -> bool {
 
 #[test]
 fn lifecycle_names_all_three_hosts_in_one_visible_sentence() {
-    let page = fs::read_to_string(root().join(OVERVIEW)).unwrap();
+    let page = overview();
     // The proposed addition in the next sentence cannot complete the host list.
     let complete = bullets(&page).any(|bullet| {
         let (visible, _) = read(&page, bullet);
@@ -196,17 +213,20 @@ fn lifecycle_names_all_three_hosts_in_one_visible_sentence() {
 
 #[test]
 fn overview_links_each_proposal_separately_from_ratified_admission() {
-    let page = fs::read_to_string(root().join(OVERVIEW)).unwrap();
+    let page = overview();
     let mut found = BTreeSet::new();
     for bullet in bullets(&page) {
         let (visible, links) = read(&page, bullet);
         let sentences: Vec<_> = visible.split(END).map(words).collect();
+        // A later sentence in this item can contradict either proposal.
+        let ratified = mentions(&words(&visible), "ratified");
         let mut claims = BTreeSet::new();
         for link in links {
             let Some((_, file)) = link.url.split_once(SPEC) else {
                 continue;
             };
             let sentence = &sentences[link.sentence];
+            let label = words(link.label);
             match file {
                 RULING => assert!(
                     mentions(sentence, "003") && direct_admission(sentence) && !proposed(sentence),
@@ -218,19 +238,31 @@ fn overview_links_each_proposal_separately_from_ratified_admission() {
                     assert!(
                         (mentions(lead, "no hidden truth") || mentions(lead, "holds back"))
                             && mentions(sentence, "no hidden truth")
+                            && !mentions(&label, "grok build")
                             && proposed(sentence)
-                            && !mentions(&words(&visible), "ratified"),
+                            && !ratified,
                         "no hidden truth needs its own proposal, never a ratification: {visible}"
                     );
                 }
                 GROK if proposed(sentence) || mentions(sentence, "009") => assert!(
                     mentions(sentence, "grok build")
+                        && !mentions(&label, "no hidden truth")
                         && proposed(sentence)
-                        && !mentions(sentence, "ratified"),
+                        && !ratified,
                     "Grok Build must separately be proposed for the specification: {visible}"
                 ),
                 _ => continue,
             }
+            // A correct URL or a neighboring number cannot repair a mislabeled link.
+            let number = if file == RULING { "003" } else { "009" };
+            let numbers = label
+                .split_whitespace()
+                .filter(|word| word.bytes().all(|b| b.is_ascii_digit()));
+            assert!(
+                numbers.eq([number]),
+                "{file} must display amendment {number} on its link: {}",
+                link.label
+            );
             claims.insert(file);
         }
         assert!(
