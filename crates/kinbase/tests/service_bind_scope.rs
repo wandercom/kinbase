@@ -52,6 +52,25 @@ fn init(directory: &Path, bind: &str, allow: Option<bool>) -> (bool, String) {
     init_with_config(directory, &config)
 }
 
+// Only relay known setting names across the two process boundaries. Neither
+// the CLI's diagnostics nor the child's panic output is safe to print here.
+fn failed_init_setting(stderr: &[u8]) -> Option<&'static str> {
+    String::from_utf8_lossy(stderr).lines().find_map(|line| {
+        let setting = line.strip_prefix("init isolation failed for ")?;
+        [
+            "cwd",
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_STATE_HOME",
+            "KINBASE_COMPANY_URL",
+            "UNRELATED_CALLER_SETTING",
+            "BIND_SCOPE_OBSERVE_INIT",
+        ]
+        .into_iter()
+        .find(|&name| name == setting)
+    })
+}
+
 fn init_with_config(directory: &Path, config: &Path) -> (bool, String) {
     let config_home = directory.join("config-home");
     let state_home = directory.join("state-home");
@@ -59,9 +78,39 @@ fn init_with_config(directory: &Path, config: &Path) -> (bool, String) {
         fs::DirBuilder::new().mode(0o700).create(path).unwrap();
     }
 
+    let kinbase = env!("CARGO_BIN_EXE_kinbase");
+    let observe = std::env::var_os("BIND_SCOPE_OBSERVE_INIT").is_some();
+    let mut launch = if observe {
+        // Check the effective cwd and environment in the process that will
+        // exec kinbase. $0 is the expected fixture root, independent of HOME.
+        // Pass paths as arguments and report only a verdict to the parent.
+        let mut probe = Command::new("/bin/sh");
+        probe
+            .arg("-c")
+            .arg(
+                r#"
+                fail() { printf 'init isolation failed for %s\n' "$1" >&2; exit 125; }
+                [ . -ef "$0" ] || fail cwd
+                [ "$HOME" = "$0" ] || fail HOME
+                [ "$XDG_CONFIG_HOME" = "$0/config-home" ] || fail XDG_CONFIG_HOME
+                [ "$XDG_STATE_HOME" = "$0/state-home" ] || fail XDG_STATE_HOME
+                [ -z "${KINBASE_COMPANY_URL+x}" ] || fail KINBASE_COMPANY_URL
+                [ -z "${UNRELATED_CALLER_SETTING+x}" ] || fail UNRELATED_CALLER_SETTING
+                [ -z "${BIND_SCOPE_OBSERVE_INIT+x}" ] || fail BIND_SCOPE_OBSERVE_INIT
+                printf 'isolated company init\n' >&2
+                exec "$@"
+                "#,
+            )
+            .arg(directory)
+            .arg(kinbase);
+        probe
+    } else {
+        Command::new(kinbase)
+    };
+
     // The launcher also resolves user settings before reading the service
     // config. Give it only fixture roots, with no caller Company overrides.
-    let output = Command::new(env!("CARGO_BIN_EXE_kinbase"))
+    let output = launch
         .current_dir(directory)
         .env_clear()
         .env("HOME", directory)
@@ -71,8 +120,17 @@ fn init_with_config(directory: &Path, config: &Path) -> (bool, String) {
         .arg(config)
         .output_alone()
         .unwrap();
-    let text = String::from_utf8_lossy(&output.stdout).to_string()
-        + &String::from_utf8_lossy(&output.stderr);
+    let mut stderr = output.stderr.as_slice();
+    if observe {
+        if let Some(rest) = stderr.strip_prefix(b"isolated company init\n") {
+            eprintln!("isolated company init");
+            stderr = rest;
+        } else if let Some(setting) = failed_init_setting(stderr) {
+            eprintln!("init isolation failed for {setting}");
+        }
+    }
+    let text =
+        String::from_utf8_lossy(&output.stdout).to_string() + &String::from_utf8_lossy(stderr);
     (output.status.success(), text)
 }
 
@@ -80,6 +138,72 @@ fn scratch() -> TempDir {
     let temp = TempDir::new().unwrap();
     fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
     temp
+}
+
+const INIT_CASES: [&str; 5] = [
+    "a_config_that_does_not_mention_the_flag_still_refuses_a_routable_bind",
+    "the_flag_set_false_is_the_same_as_absent",
+    "a_routable_bind_is_accepted_only_when_the_flag_asks_for_it",
+    "a_loopback_bind_needs_no_flag",
+    "a_non_boolean_flag_is_malformed_configuration_rather_than_false",
+];
+
+// Regression for #101. Keeping just XDG_CONFIG_HOME can leave every bind
+// decision intact while the caller's cwd, HOME, state and overrides leak.
+#[test]
+fn init_cases_run_with_only_their_fixture_settings() {
+    let caller = scratch();
+    let home = caller.path();
+    let executable = std::env::current_exe().unwrap();
+    // Separate reports tie each observation to one case. Run all five before
+    // checking the evidence so a missing observation cannot hide a lost case.
+    let runs = INIT_CASES.map(|case| {
+        let output = Command::new(&executable)
+            .current_dir(home)
+            .env_clear()
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join("config-home"))
+            .env("XDG_STATE_HOME", home.join("state-home"))
+            .env("KINBASE_COMPANY_URL", "http://company.invalid:8421")
+            .env("UNRELATED_CALLER_SETTING", "present")
+            .env("BIND_SCOPE_OBSERVE_INIT", "1")
+            .args([
+                "--exact",
+                case,
+                "--nocapture",
+                "--format=pretty",
+                "--color=never",
+            ])
+            .output_alone()
+            .expect("could not run the init case");
+        (case, output)
+    });
+
+    for (case, output) in &runs {
+        if let Some(setting) = failed_init_setting(&output.stderr) {
+            panic!("{case} failed to isolate {setting}");
+        }
+        let report = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success()
+                && report
+                    .lines()
+                    .any(|line| line.split_whitespace().eq(["test", *case, "...", "ok"])),
+            "{case} did not run and pass under the synthetic caller ({})",
+            output.status,
+        );
+    }
+    for (case, output) in runs {
+        let observations = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            observations
+                .lines()
+                .filter(|line| *line == "isolated company init")
+                .count(),
+            1,
+            "{case} must verify isolation at exactly one company init launch",
+        );
+    }
 }
 
 #[test]
@@ -102,13 +226,7 @@ fn init_cases_ignore_and_preserve_malformed_parent_settings() {
 
     // Only these exact cases may run in the child, excluding this test and the
     // socket checks. Inheriting the broken config would mask the bind decisions.
-    let cases = [
-        "a_config_that_does_not_mention_the_flag_still_refuses_a_routable_bind",
-        "the_flag_set_false_is_the_same_as_absent",
-        "a_routable_bind_is_accepted_only_when_the_flag_asks_for_it",
-        "a_loopback_bind_needs_no_flag",
-        "a_non_boolean_flag_is_malformed_configuration_rather_than_false",
-    ];
+    let cases = INIT_CASES;
     let output = Command::new(std::env::current_exe().unwrap())
         .env_clear()
         .env("HOME", home)
