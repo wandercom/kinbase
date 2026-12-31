@@ -6,7 +6,7 @@ use crate::time::{format_rfc3339_millis, now_rfc3339_millis, parse_rfc3339_milli
 use chrono::Duration;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use uuid::Uuid;
 
@@ -2252,41 +2252,39 @@ pub fn checkpoint_internal(session: &str) -> Result<(Value, Option<ContractError
     let repo = std::env::current_dir().map_err(io_error)?;
     if !candidates.is_empty() {
         let launcher = crate::launcher::Launcher::load();
-        let latest = latest_receipts(&candidates.keys().map(String::as_str).collect());
+        let latest = latest_receipts(&repo, &candidates.keys().map(String::as_str).collect());
         let mut decisions_synced = false;
+        let mut personal_admissions = None;
         // Company last, as `observe` admits: a Codebase sibling committed
         // after the Company attempt failed would be owed no apology.
-        let mut ordered: Vec<&Value> = candidates.values().collect();
-        ordered.sort_by_key(|candidate| {
+        let mut ordered: Vec<_> = candidates.iter().collect();
+        ordered.sort_by_key(|(_, candidate)| {
             crate::json::get_str(candidate, "destination")
                 .is_some_and(|destination| destination.starts_with("company"))
         });
-        for candidate in ordered {
+        for (id, candidate) in ordered {
             let admitted = (|| {
                 let digest = candidate_digest(candidate)?;
                 let latest = latest.as_ref().map_err(Clone::clone)?;
-                if let Some(previous) = candidate_key(candidate, &digest)
-                    .and_then(|key| latest.get(&key))
-                    .filter(|receipt| receipt_settled(receipt))
-                {
-                    // Acting on a found receipt: make sure it is on disk
-                    // first, once for the whole checkpoint.
-                    if !decisions_synced {
-                        crate::store::sync_record(
-                            crate::StoreKind::Personal,
-                            &repo,
-                            "proposal-decisions.jsonl",
-                        )?;
-                        decisions_synced = true;
-                    }
-                    return Ok(Admission::Settled(previous.clone()));
+                if let Some(previous) = settled_receipt(latest, candidate, &digest) {
+                    return replay_settled(&repo, previous, &mut decisions_synced);
                 }
-                match &launcher {
-                    Ok(launcher) => {
-                        admit_unsettled(launcher, &repo, candidate, &digest).map(Admission::Decided)
-                    }
-                    Err(error) => Err(error.clone()),
+                let launcher = launcher.as_ref().map_err(Clone::clone)?;
+                if crate::json::get_str(candidate, "destination") == Some("personal") {
+                    // Recheck and admit the Personal batch under one lock, then
+                    // report its results in the original candidate order.
+                    let results = personal_admissions.get_or_insert_with(|| {
+                        admit_checkpoint_personal(&repo, &candidates, latest)
+                    });
+                    return results
+                        .as_mut()
+                        .map_err(|error| error.clone())?
+                        .remove(id.as_str())
+                        .ok_or_else(|| {
+                            ContractError::internal("missing Personal admission outcome")
+                        })?;
                 }
+                admit_unsettled(launcher, &repo, candidate, &digest)
             })();
             match admitted {
                 Ok(Admission::Settled(previous)) => {
@@ -5181,7 +5179,9 @@ fn admit_candidate(
         crate::store::sync_record(crate::StoreKind::Personal, repo, "proposal-decisions.jsonl")?;
         return Ok(previous);
     }
-    admit_unsettled(launcher, repo, record, &digest)
+    admit_unsettled(launcher, repo, record, &digest).map(|admission| match admission {
+        Admission::Settled(receipt) | Admission::Decided(receipt) => receipt,
+    })
 }
 
 /// The content address of a candidate's bytes, refused when it differs from
@@ -5234,14 +5234,39 @@ fn receipt_settled(receipt: &Value) -> bool {
     matches!(decision_state(receipt), "committed" | "refused")
 }
 
+fn settled_receipt<'a>(
+    latest: &'a HashMap<ReceiptKey, Value>,
+    candidate: &Value,
+    digest: &str,
+) -> Option<&'a Value> {
+    latest
+        .get(&candidate_key(candidate, digest)?)
+        .filter(|receipt| receipt_settled(receipt))
+}
+
+fn replay_settled(
+    repo: &Path,
+    receipt: &Value,
+    decisions_synced: &mut bool,
+) -> Result<Admission, ContractError> {
+    // Sync once for the snapshot containing this receipt. The fresh read under
+    // the Personal admission lock can see decisions made after the first sync.
+    if !*decisions_synced {
+        crate::store::sync_record(crate::StoreKind::Personal, repo, "proposal-decisions.jsonl")?;
+        *decisions_synced = true;
+    }
+    Ok(Admission::Settled(receipt.clone()))
+}
+
 /// The last receipt for each of `candidates`, from one streamed read of the
 /// decision ledger. Looking each candidate's receipts up on its own read the
 /// whole ledger once per candidate: a Stop in a session with 2,774
 /// candidates read 6 MB 2,774 times and took 28 s.
 fn latest_receipts(
+    repo: &Path,
     candidates: &BTreeSet<&str>,
-) -> Result<std::collections::HashMap<ReceiptKey, Value>, ContractError> {
-    let mut latest = std::collections::HashMap::new();
+) -> Result<HashMap<ReceiptKey, Value>, ContractError> {
+    let mut latest = HashMap::new();
     if candidates.is_empty() {
         return Ok(latest);
     }
@@ -5251,10 +5276,9 @@ fn latest_receipts(
     // filter on the parsed receipt below still decides.
     let markers: std::collections::HashSet<String> =
         candidates.iter().map(|id| value_marker(id)).collect();
-    let repo = std::env::current_dir().map_err(io_error)?;
     let receipts = crate::store::read_records_complete_where(
         crate::StoreKind::Personal,
-        &repo,
+        repo,
         "proposal-decisions.jsonl",
         |line| line_holds_marker(line, &markers),
     )?;
@@ -5291,15 +5315,81 @@ fn line_holds_marker(line: &[u8], markers: &std::collections::HashSet<String>) -
     false
 }
 
-/// Admit a candidate that has no settled receipt for its exact bytes.
-fn admit_unsettled(
-    launcher: &crate::launcher::Launcher,
+/// Personal candidates with no settled receipt in the checkpoint's initial scan.
+fn admit_checkpoint_personal<'a>(
     repo: &Path,
-    record: &Value,
-    digest: &str,
-) -> Result<Value, ContractError> {
-    let candidate = crate::json::get_str(record, "candidate_id").unwrap_or_default();
-    let destination = crate::json::get_str(record, "destination").unwrap_or_default();
+    candidates: &'a BTreeMap<String, Value>,
+    latest: &HashMap<ReceiptKey, Value>,
+) -> Result<BTreeMap<&'a str, Result<Admission, ContractError>>, ContractError> {
+    let pending: Vec<_> = candidates
+        .iter()
+        .filter(|(_, candidate)| {
+            crate::json::get_str(candidate, "destination") == Some("personal")
+        })
+        .filter_map(|(id, candidate)| {
+            // The checkpoint reports an invalid digest in its normal order.
+            let digest = candidate_digest(candidate).ok()?;
+            settled_receipt(latest, candidate, &digest)
+                .is_none()
+                .then_some((id.as_str(), candidate, digest))
+        })
+        .collect();
+    let ids = pending.iter().map(|(id, _, _)| *id).collect();
+    let mut batch = PersonalAdmissions::lock(repo, &ids)?;
+    Ok(pending
+        .into_iter()
+        .map(|(id, candidate, digest)| (id, batch.admit(candidate, &digest)))
+        .collect())
+}
+
+/// A process can write an automatic Personal admission's event only after
+/// checking for its settled receipt under this store's lock. A repo lock
+/// would miss other repositories sharing the store. The observe and queue
+/// locks are already released, and the receipt writer takes its ledger lock
+/// inside this boundary.
+struct PersonalAdmissions<'a> {
+    _lock: std::fs::File,
+    repo: &'a Path,
+    latest: HashMap<ReceiptKey, Value>,
+    decisions_synced: bool,
+}
+
+impl<'a> PersonalAdmissions<'a> {
+    fn lock(repo: &'a Path, candidates: &BTreeSet<&str>) -> Result<Self, ContractError> {
+        let root = crate::store::ensure_store_root(crate::StoreKind::Personal, repo)?;
+        let lock =
+            crate::paths::lock_file(&root.join(".admission.lock"), "Personal admission lock")?;
+        let latest = latest_receipts(repo, candidates)?;
+        Ok(Self {
+            _lock: lock,
+            repo,
+            latest,
+            decisions_synced: false,
+        })
+    }
+
+    fn admit(&mut self, record: &Value, digest: &str) -> Result<Admission, ContractError> {
+        if let Some(previous) = settled_receipt(&self.latest, record, digest) {
+            return replay_settled(self.repo, previous, &mut self.decisions_synced);
+        }
+        let candidate = crate::json::get_str(record, "candidate_id").unwrap_or_default();
+        let (mut receipt, _) = pending_receipt(candidate, "personal", digest);
+        let (fact_id, event_id) = write_fact_event(crate::StoreKind::Personal, self.repo, record)?;
+        merge_receipt(
+            &mut receipt,
+            &json!({"fact_id": fact_id, "event_id": event_id, "state": "committed"}),
+        );
+        crate::store::append_record_durable(
+            crate::StoreKind::Personal,
+            self.repo,
+            "proposal-decisions.jsonl",
+            &receipt,
+        )?;
+        Ok(Admission::Decided(receipt))
+    }
+}
+
+fn pending_receipt(candidate: &str, destination: &str, digest: &str) -> (Value, String) {
     let receipt_id = receipt_id(candidate, destination, digest);
     let receipt = json!({
         "candidate_id": candidate,
@@ -5310,15 +5400,24 @@ fn admit_unsettled(
         "receipt_id": receipt_id,
         "state": "pending"
     });
+    (receipt, receipt_id)
+}
+
+/// Admit a candidate whose caller did not find a settled receipt.
+fn admit_unsettled(
+    launcher: &crate::launcher::Launcher,
+    repo: &Path,
+    record: &Value,
+    digest: &str,
+) -> Result<Admission, ContractError> {
+    let candidate = crate::json::get_str(record, "candidate_id").unwrap_or_default();
+    let destination = crate::json::get_str(record, "destination").unwrap_or_default();
     match destination_store(destination)? {
         crate::StoreKind::Personal => {
-            let (fact_id, event_id) = write_fact_event(crate::StoreKind::Personal, repo, record)?;
-            finalize_principal_receipt(
-                &receipt,
-                &json!({"fact_id": fact_id, "event_id": event_id, "state": "committed"}),
-            )
+            PersonalAdmissions::lock(repo, &BTreeSet::from([candidate]))?.admit(record, digest)
         }
         _ => {
+            let (mut receipt, receipt_id) = pending_receipt(candidate, destination, digest);
             let saga = fanout_saga_result(
                 launcher,
                 repo,
@@ -5328,9 +5427,8 @@ fn admit_unsettled(
                 &receipt_id,
                 &receipt,
             )?;
-            let mut receipt = receipt;
             merge_receipt(&mut receipt, &saga);
-            Ok(receipt)
+            Ok(Admission::Decided(receipt))
         }
     }
 }
