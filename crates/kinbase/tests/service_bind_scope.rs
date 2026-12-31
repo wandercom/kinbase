@@ -162,6 +162,8 @@ fn init_cases_run_with_only_their_fixture_settings() {
             .current_dir(home)
             .env_clear()
             .env("HOME", home)
+            // Keep child scratch files under the configured temp root.
+            .env("TMPDIR", home)
             .env("XDG_CONFIG_HOME", home.join("config-home"))
             .env("XDG_STATE_HOME", home.join("state-home"))
             .env("KINBASE_COMPANY_URL", "http://company.invalid:8421")
@@ -230,6 +232,8 @@ fn init_cases_ignore_and_preserve_malformed_parent_settings() {
     let output = Command::new(std::env::current_exe().unwrap())
         .env_clear()
         .env("HOME", home)
+        // Keep child scratch files under the configured temp root.
+        .env("TMPDIR", home)
         .env("XDG_CONFIG_HOME", &config_home)
         .env("XDG_STATE_HOME", home.join("state-home"))
         .env("KINBASE_COMPANY_URL", "http://company.invalid:8421")
