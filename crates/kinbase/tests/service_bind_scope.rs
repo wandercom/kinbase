@@ -47,13 +47,25 @@ fn service_config(directory: &Path, bind: &str, allow: Option<bool>) -> std::pat
     path
 }
 
+fn init_command(directory: &Path, config: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kinbase"));
+    // The launcher reads its user config before company init loads the service config.
+    command
+        .args(["company", "init", "--config"])
+        .arg(config)
+        .env("HOME", directory)
+        .env("XDG_CONFIG_HOME", directory.join("xdg-config"))
+        .env("XDG_STATE_HOME", directory.join("xdg-state"))
+        .env_remove("KINBASE_COMPANY_URL")
+        .env_remove("KINBASE_CLIENT_KEY_FD")
+        .env_remove("KINBASE_SHARED_CONFIG_FD")
+        .env_remove("KINBASE_PERSONAL_ROOT");
+    command
+}
+
 fn init(directory: &Path, bind: &str, allow: Option<bool>) -> (bool, String) {
     let config = service_config(directory, bind, allow);
-    let output = Command::new(env!("CARGO_BIN_EXE_kinbase"))
-        .args(["company", "init", "--config"])
-        .arg(&config)
-        .output_alone()
-        .unwrap();
+    let output = init_command(directory, &config).output_alone().unwrap();
     let text = String::from_utf8_lossy(&output.stdout).to_string()
         + &String::from_utf8_lossy(&output.stderr);
     (output.status.success(), text)
@@ -80,7 +92,14 @@ fn a_config_that_does_not_mention_the_flag_still_refuses_a_routable_bind() {
 fn the_flag_set_false_is_the_same_as_absent() {
     let temp = scratch();
     let (succeeded, text) = init(temp.path(), "0.0.0.0:8421", Some(false));
-    assert!(!succeeded, "allow_non_loopback = false accepted a routable bind: {text}");
+    assert!(
+        !succeeded,
+        "allow_non_loopback = false accepted a routable bind: {text}"
+    );
+    assert!(
+        text.contains("bind must be a loopback address"),
+        "refused for the wrong reason: {text}",
+    );
 }
 
 #[test]
@@ -216,11 +235,7 @@ fn a_non_boolean_flag_is_malformed_configuration_rather_than_false() {
         .unwrap();
     file.write_all(text.as_bytes()).unwrap();
     drop(file);
-    let output = Command::new(env!("CARGO_BIN_EXE_kinbase"))
-        .args(["company", "init", "--config"])
-        .arg(&path)
-        .output_alone()
-        .unwrap();
+    let output = init_command(temp.path(), &path).output_alone().unwrap();
     let text = String::from_utf8_lossy(&output.stdout).to_string()
         + &String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "a quoted boolean was accepted: {text}");
@@ -228,4 +243,50 @@ fn a_non_boolean_flag_is_malformed_configuration_rather_than_false() {
         text.contains("must be a boolean"),
         "refused for the wrong reason: {text}",
     );
+}
+
+// Regression for #74. Run the real init tests as children so only their
+// launcher inherits broken settings, even when libtest runs tests in parallel.
+#[test]
+fn init_cases_ignore_malformed_caller_settings() {
+    let outer = scratch();
+    let config_home = outer.path().join("config");
+    let config_dir = config_home.join("kinbase");
+    fs::create_dir_all(&config_dir).unwrap();
+    let config = config_dir.join("config.toml");
+    let malformed = b"[personal\n";
+    fs::write(&config, malformed).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let cases = [
+        "a_config_that_does_not_mention_the_flag_still_refuses_a_routable_bind",
+        "the_flag_set_false_is_the_same_as_absent",
+        "a_routable_bind_is_accepted_only_when_the_flag_asks_for_it",
+        "a_loopback_bind_needs_no_flag",
+        "a_non_boolean_flag_is_malformed_configuration_rather_than_false",
+    ];
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "--format=pretty", "--test-threads=1"])
+        .args(cases)
+        .env_clear()
+        .env("HOME", outer.path())
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("XDG_STATE_HOME", outer.path().join("state"))
+        .env("KINBASE_COMPANY_URL", "http://192.0.2.1:8421")
+        .output_alone()
+        .unwrap();
+
+    // Each directory started with exactly one entry. Reading the original
+    // file also checks that none of those entries was renamed or removed.
+    for directory in [outer.path(), &config_home, &config_dir] {
+        assert_eq!(fs::read_dir(directory).unwrap().count(), 1, "{directory:?}");
+    }
+    assert_eq!(fs::read(&config).unwrap(), malformed.as_slice());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    // A stale exact filter can silently select zero tests.
+    for case in cases {
+        assert!(stdout.contains(case), "missing {case} in {stdout}");
+    }
 }
