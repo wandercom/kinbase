@@ -6,6 +6,10 @@ Notable changes to Kinbase. Dates are UTC.
 
 ### Added
 
+- `kinbase company admit --database --company-id --root-sha256 --documents`:
+  admits registries and fact-events that their authorities already signed into
+  a private copy of a closed Company backup. It runs the service endpoints' own
+  checks and needs no token and no private key.
 - `kinbase session abandon-fanout --destination company:<id>`: settles this
   repository's fan-outs to a Company destination not expected to commit them (an
   event parked in the steward queue) as refused, so recovery stops posting them on

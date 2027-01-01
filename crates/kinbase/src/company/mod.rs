@@ -3,6 +3,7 @@
 //! self-initializes per Validator ruling R-2), and steward helpers that sign
 //! and publish documents with the root key.
 
+pub mod admit;
 pub mod cache;
 pub mod client;
 pub mod db;
