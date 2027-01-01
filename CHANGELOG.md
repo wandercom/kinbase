@@ -185,6 +185,14 @@ Notable changes to Kinbase. Dates are UTC.
   own, all are ordered by file modification time.
 - Two concurrent checkpoints no longer fail on adding the quarantine identity
   column, and concurrent retries of one admission commit one event.
+- A Codebase admission racing another admission of the same candidate no
+  longer fails with `RUN_INTEGRITY_FAILED` ("re-read committed event: entity
+  not found") after the other one committed the event. When the other bound
+  its event bytes between this admission's first look at the journal and its
+  second, this one kept the bytes it had built itself. It then skipped the
+  event write the other had done, wrote a receipt for its own bytes, and
+  re-read a content address that held nothing. It now commits the bound
+  bytes. (#61)
 - A prompt the `UserPromptSubmit` hook captured and the transcript's copy of
   the same message are one message: the transcript copy takes the hook's id,
   so it mints no second set of candidates and receipts, and a Stop returns
