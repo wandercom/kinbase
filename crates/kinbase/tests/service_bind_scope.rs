@@ -11,7 +11,7 @@ mod support;
 
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
 use support::SpawnAlone;
@@ -49,9 +49,26 @@ fn service_config(directory: &Path, bind: &str, allow: Option<bool>) -> std::pat
 
 fn init(directory: &Path, bind: &str, allow: Option<bool>) -> (bool, String) {
     let config = service_config(directory, bind, allow);
+    init_with_config(directory, &config)
+}
+
+fn init_with_config(directory: &Path, config: &Path) -> (bool, String) {
+    let config_home = directory.join("config-home");
+    let state_home = directory.join("state-home");
+    for path in [&config_home, &state_home] {
+        fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+
+    // The launcher also resolves user settings before reading the service
+    // config. Give it only fixture roots, with no caller Company overrides.
     let output = Command::new(env!("CARGO_BIN_EXE_kinbase"))
+        .current_dir(directory)
+        .env_clear()
+        .env("HOME", directory)
+        .env("XDG_CONFIG_HOME", config_home)
+        .env("XDG_STATE_HOME", state_home)
         .args(["company", "init", "--config"])
-        .arg(&config)
+        .arg(config)
         .output_alone()
         .unwrap();
     let text = String::from_utf8_lossy(&output.stdout).to_string()
@@ -63,6 +80,88 @@ fn scratch() -> TempDir {
     let temp = TempDir::new().unwrap();
     fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
     temp
+}
+
+#[test]
+fn init_cases_ignore_and_preserve_malformed_parent_settings() {
+    let parent = scratch();
+    let home = parent.path();
+    let config_home = home.join("config-home");
+    let kinbase = config_home.join("kinbase");
+    let config = kinbase.join("config.toml");
+    let malformed = b"schema_version = [\n";
+    fs::create_dir_all(&kinbase).unwrap();
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&config)
+        .unwrap()
+        .write_all(malformed)
+        .unwrap();
+
+    // Only these exact cases may run in the child, excluding this test and the
+    // socket checks. Inheriting the broken config would mask the bind decisions.
+    let cases = [
+        "a_config_that_does_not_mention_the_flag_still_refuses_a_routable_bind",
+        "the_flag_set_false_is_the_same_as_absent",
+        "a_routable_bind_is_accepted_only_when_the_flag_asks_for_it",
+        "a_loopback_bind_needs_no_flag",
+        "a_non_boolean_flag_is_malformed_configuration_rather_than_false",
+    ];
+    let output = Command::new(std::env::current_exe().unwrap())
+        .env_clear()
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("XDG_STATE_HOME", home.join("state-home"))
+        .env("KINBASE_COMPANY_URL", "http://company.invalid:8421")
+        .args([
+            "--exact",
+            "--test-threads=1",
+            "--format=pretty",
+            "--color=never",
+        ])
+        .args(cases)
+        .output_alone()
+        .expect("could not run the init test process");
+
+    // The config is the only leaf. Reading it at its original path and checking
+    // every ancestor also catches new entries, including a new state directory.
+    assert!(
+        fs::read(&config).unwrap().as_slice() == malformed,
+        "parent config changed",
+    );
+    for directory in [home, &config_home, &kinbase] {
+        assert_eq!(
+            fs::read_dir(directory).unwrap().count(),
+            1,
+            "parent entries changed",
+        );
+    }
+
+    let report = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() {
+        // Show the first failure from the synthetic child, hiding the parent
+        // path and bounding both streams even if the harness emits a backtrace.
+        let root = home.to_string_lossy();
+        panic!(
+            "init test process failed ({})\nstdout\n{:.2048}\nstderr\n{:.512}",
+            output.status,
+            report.replace(root.as_ref(), "<parent>"),
+            String::from_utf8_lossy(&output.stderr).replace(root.as_ref(), "<parent>"),
+        );
+    }
+
+    // libtest can exit successfully with zero matches after a rename.
+    for case in cases {
+        assert!(
+            report
+                .lines()
+                .any(|line| line.split_whitespace().eq(["test", case, "...", "ok"])),
+            "{case} did not run and pass under malformed parent settings ({})",
+            output.status,
+        );
+    }
 }
 
 #[test]
@@ -80,7 +179,14 @@ fn a_config_that_does_not_mention_the_flag_still_refuses_a_routable_bind() {
 fn the_flag_set_false_is_the_same_as_absent() {
     let temp = scratch();
     let (succeeded, text) = init(temp.path(), "0.0.0.0:8421", Some(false));
-    assert!(!succeeded, "allow_non_loopback = false accepted a routable bind: {text}");
+    assert!(
+        !succeeded,
+        "allow_non_loopback = false accepted a routable bind: {text}",
+    );
+    assert!(
+        text.contains("bind must be a loopback address"),
+        "allow_non_loopback = false was refused for the wrong reason: {text}",
+    );
 }
 
 #[test]
@@ -216,14 +322,8 @@ fn a_non_boolean_flag_is_malformed_configuration_rather_than_false() {
         .unwrap();
     file.write_all(text.as_bytes()).unwrap();
     drop(file);
-    let output = Command::new(env!("CARGO_BIN_EXE_kinbase"))
-        .args(["company", "init", "--config"])
-        .arg(&path)
-        .output_alone()
-        .unwrap();
-    let text = String::from_utf8_lossy(&output.stdout).to_string()
-        + &String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "a quoted boolean was accepted: {text}");
+    let (succeeded, text) = init_with_config(temp.path(), &path);
+    assert!(!succeeded, "a quoted boolean was accepted: {text}");
     assert!(
         text.contains("must be a boolean"),
         "refused for the wrong reason: {text}",
