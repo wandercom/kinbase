@@ -288,6 +288,13 @@ fn dispatch(json: bool, command: Command, native_stop: &mut bool) -> Result<(), 
             )
             .map_err(internal)?;
         }
+        Command::Ask { question, as_of } => {
+            let instant = match as_of {
+                Some(text) => explicit_as_of(&text)?,
+                None => crate::time::proof_clock(),
+            };
+            crate::projector::ask(&launcher, &question, &instant, json)?;
+        }
         Command::Project {
             repo,
             task,
@@ -346,7 +353,7 @@ fn dispatch(json: bool, command: Command, native_stop: &mut bool) -> Result<(), 
                     .and_then(|projection_as_of| {
                         crate::projector::project_with(
                             &launcher,
-                            &repo,
+                            Some(repo.as_path()),
                             &question,
                             &question,
                             &[],
@@ -486,6 +493,18 @@ fn read_question() -> Result<String, ContractError> {
         return Err(refused("recall reads its question from standard input, and none was given"));
     }
     Ok(question)
+}
+
+fn explicit_as_of(text: &str) -> Result<crate::time::AsOf, ContractError> {
+    crate::time::AsOf::explicit(text).map_err(|message| {
+        ContractError::new(
+            "CONFIG_INVARIANT",
+            message,
+            "Pass --as-of as RFC 3339 UTC with millisecond precision, e.g. 2026-09-07T12:00:00.000Z.",
+            false,
+            crate::error::ExitCode::Refused,
+        )
+    })
 }
 
 fn resolve_as_of(

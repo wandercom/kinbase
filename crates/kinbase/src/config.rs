@@ -666,7 +666,17 @@ pub fn parse_user_config(path: &Path, text: &str) -> Result<UserConfig, Contract
                     "company.facts_token_file",
                 )?,
                 root_public_key_file: absolute(
-                    required_str(section, "root_public_key_file", "company")?,
+                    required_str(section, "root_public_key_file", "company").map_err(|error| {
+                        ContractError::refused(
+                            "CONFIG_INVARIANT",
+                            error.message,
+                            concat!(
+                                "Set company.root_public_key_file to the absolute path of the ",
+                                "Company root public key file supplied by your store operator. ",
+                                "See README.md#company-gateway-reads for the gateway configuration.",
+                            ),
+                        )
+                    })?,
                     "company.root_public_key_file",
                 )?,
                 cache_root: absolute(

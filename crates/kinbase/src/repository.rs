@@ -2068,6 +2068,18 @@ pub(crate) fn store_refresh(
     root: &PublicKey,
     now: &str,
 ) -> Result<Value, ContractError> {
+    store_refresh_with_scope(client, cache, repository_uuid, refresh, root, now, false)
+}
+
+fn store_refresh_with_scope(
+    client: &crate::company::client::Client,
+    cache: &mut crate::company::cache::Cache,
+    repository_uuid: &str,
+    refresh: SnapshotRefresh,
+    root: &PublicKey,
+    now: &str,
+    company_wide: bool,
+) -> Result<Value, ContractError> {
     let receipt = match refresh {
         SnapshotRefresh::Snapshot(snapshot) => {
             cache.store_snapshot(&snapshot, root, now)?;
@@ -2075,7 +2087,7 @@ pub(crate) fn store_refresh(
         }
         SnapshotRefresh::Unchanged(receipt) => receipt,
     };
-    match cache.store_unchanged(&receipt, root, now) {
+    match cache.store_unchanged_with_scope(&receipt, root, now, company_wide) {
         Ok(()) => Ok(receipt),
         Err(error) if error.code == "DIGEST_MISMATCH" => {
             match client.refresh_for(repository_uuid, None)? {
@@ -2105,6 +2117,24 @@ pub fn ensure_authority_snapshot_for(
     requested_cursor: Option<&str>,
     as_of: &str,
 ) -> Result<(String, &'static str), ContractError> {
+    ensure_authority_snapshot_with_scope(launcher, repository_uuid, requested_cursor, as_of, false)
+}
+
+/// A Company-only brief needs all Company facts, not a repository-filtered cache.
+pub(crate) fn ensure_company_authority_snapshot(
+    launcher: &Launcher,
+    as_of: &str,
+) -> Result<(String, &'static str), ContractError> {
+    ensure_authority_snapshot_with_scope(launcher, "", None, as_of, true)
+}
+
+fn ensure_authority_snapshot_with_scope(
+    launcher: &Launcher,
+    repository_uuid: &str,
+    requested_cursor: Option<&str>,
+    as_of: &str,
+    company_wide: bool,
+) -> Result<(String, &'static str), ContractError> {
     let Some(mut company) = launcher.company()? else {
         return Err(ContractError::degraded(
             "CACHE_EXPIRED",
@@ -2123,11 +2153,37 @@ pub fn ensure_authority_snapshot_for(
     } else {
         format!("repository:{repository_uuid}")
     };
-    let scope_matches = repository_uuid.is_empty()
-        || company.cache.facts_scope().as_deref() == Some(wanted_scope.as_str());
-    let cache_fresh = company.cache.state == crate::company::cache::CacheState::Warm
-        && !cache_needs_refresh(&company.cache, &now)
-        && scope_matches;
+    // The Company-wide brief can reuse or renew only content signed by this
+    // invocation's root. An unusable cache still gets a full refresh attempt.
+    let verified_snapshot = if company_wide {
+        company
+            .cache
+            .verified_company_snapshot(&company.root)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let (cache_fresh, current_cursor) = if company_wide {
+        (
+            verified_snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.is_fresh_at(&now)),
+            verified_snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.freshness_field("authority_cursor"))
+                .unwrap_or("0"),
+        )
+    } else {
+        let scope_matches = repository_uuid.is_empty()
+            || company.cache.facts_scope().as_deref() == Some(wanted_scope.as_str());
+        (
+            company.cache.state == crate::company::cache::CacheState::Warm
+                && !cache_needs_refresh(&company.cache, &now)
+                && scope_matches,
+            cached_cursor.as_str(),
+        )
+    };
     // An explicit cursor is a temporal boundary for this invocation. It is
     // not a demand that the local registry cache already contain a snapshot
     // at or beyond that boundary; the reducer still sees and reports the
@@ -2136,23 +2192,31 @@ pub fn ensure_authority_snapshot_for(
         return Ok((requested.to_owned(), "requested"));
     }
     if cache_fresh
-        && crate::reducer::cursor_order(&cached_cursor, requested) != std::cmp::Ordering::Less
+        && crate::reducer::cursor_order(current_cursor, requested) != std::cmp::Ordering::Less
     {
-        return Ok((cached_cursor, "cache"));
+        return Ok((current_cursor.to_owned(), "cache"));
     }
-    let known = company.cache.known_content_digest(&wanted_scope);
+    let known = if company_wide {
+        verified_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.known_digest())
+            .map(str::to_owned)
+    } else {
+        company.cache.known_content_digest(&wanted_scope)
+    };
     match company
         .client
         .refresh_for(repository_uuid, known.as_deref())
     {
         Ok(refresh) => {
-            let answer = store_refresh(
+            let answer = store_refresh_with_scope(
                 &company.client,
                 &mut company.cache,
                 repository_uuid,
                 refresh,
                 &company.root,
                 &now,
+                company_wide,
             )?;
             let cursor = crate::json::get_str(&answer, "authority_cursor")
                 .map(str::to_owned)
@@ -2182,10 +2246,10 @@ pub fn ensure_authority_snapshot_for(
         }
         Err(error) => {
             if cache_fresh
-                && crate::reducer::cursor_order(&cached_cursor, requested)
+                && crate::reducer::cursor_order(current_cursor, requested)
                     != std::cmp::Ordering::Less
             {
-                return Ok((cached_cursor, "cache"));
+                return Ok((current_cursor.to_owned(), "cache"));
             }
             Err(ContractError::degraded(
                 "CACHE_EXPIRED",
