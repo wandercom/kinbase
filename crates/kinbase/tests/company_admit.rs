@@ -77,6 +77,21 @@ impl Store {
         serde_json::from_slice(&result.stdout).unwrap()
     }
 
+    /// Refused for this reason. Any other failure to run is not a pass.
+    fn refuse(&self, documents: &[Value], code: &str, message: &str) {
+        Self::refused(&self.admit(documents), code, message);
+    }
+
+    fn refused(result: &Output, code: &str, message: &str) {
+        assert!(!result.status.success());
+        let error = &serde_json::from_slice::<Value>(&result.stdout).unwrap()["error"];
+        assert_eq!(error["code"], code, "{error}");
+        assert!(
+            error["message"].as_str().unwrap().contains(message),
+            "{error}"
+        );
+    }
+
     fn visible(&self) -> Value {
         let result = self.run(
             COMPANY,
@@ -159,30 +174,30 @@ fn a_document_its_authority_did_not_sign_is_refused() {
     let stranger = PrivateKey::generate();
     let store = Store::new();
     // Only the root can say who owns a scope.
-    assert!(
-        !store
-            .admit(&[registry(&stranger, &author, "1")])
-            .status
-            .success()
+    store.refuse(
+        &[registry(&stranger, &author, "1")],
+        "AUTHORITY_WRONG_SCOPE",
+        "steward key",
     );
-    assert!(
-        !store
-            .admit(&[note(&author, "a", "Lunar orchard", "accepted", &[])])
-            .status
-            .success()
+    store.refuse(
+        &[note(&author, "a", "Lunar orchard", "accepted", &[])],
+        "AUTHORITY_WRONG_SCOPE",
+        "exact authority scope",
     );
     store.accept(&[registry(&store.root, &author, "1")]);
     let mut altered = note(&author, "a", "Lunar orchard", "accepted", &[]);
     altered["statement"] = json!("Solar orchard");
     let mut unsigned = note(&author, "a", "Lunar orchard", "accepted", &[]);
     unsigned.as_object_mut().unwrap().remove("signature");
-    for document in [
-        altered,
-        unsigned,
-        note(&stranger, "a", "Lunar orchard", "accepted", &[]),
-        json!({"schema": "kinbase-revocation/1"}),
+    let foreign = note(&stranger, "a", "Lunar orchard", "accepted", &[]);
+    let other = json!({"schema": "kinbase-revocation/1"});
+    for (document, code, message) in [
+        (altered, "SIGNATURE_INVALID", "signature failed"),
+        (unsigned, "DIGEST_MISMATCH", "signature"),
+        (foreign, "AUTHORITY_WRONG_SCOPE", "exact authority scope"),
+        (other, "CONFIG_INVARIANT", "admitted offline"),
     ] {
-        assert!(!store.admit(&[document]).status.success());
+        store.refuse(&[document], code, message);
         assert_eq!(store.visible(), json!([]));
     }
     // A replaced registry cannot return, and a new key does not inherit notes.
@@ -190,11 +205,10 @@ fn a_document_its_authority_did_not_sign_is_refused() {
     store.accept(&[note(&author, "a", "Lunar orchard", "accepted", &[])]);
     store.accept(&[registry(&store.root, &next, "2")]);
     assert_eq!(store.visible(), json!([]));
-    assert!(
-        !store
-            .admit(&[registry(&store.root, &author, "1")])
-            .status
-            .success()
+    store.refuse(
+        &[registry(&store.root, &author, "1")],
+        "APPROVAL_REPLAY",
+        "superseded",
     );
 }
 
@@ -204,15 +218,16 @@ fn a_wrong_store_or_an_open_one_is_left_untouched() {
     let author = PrivateKey::generate();
     let document = [registry(&store.root, &author, "1")];
     let before = fs::read(&store.path).unwrap();
-    for (company, pin) in [
-        ("other", store.pin.as_str()),
-        (COMPANY, sha256_text("other").as_str()),
+    for (company, pin, message) in [
+        ("other", store.pin.as_str(), "wrong Company"),
+        (COMPANY, sha256_text("other").as_str(), "root digest"),
     ] {
-        assert!(!store.admit_as(company, pin, &document).status.success());
+        let result = store.admit_as(company, pin, &document);
+        Store::refused(&result, "CONFIG_INVARIANT", message);
     }
     let wal = store.dir.path().join("copy.db-wal");
     fs::write(&wal, b"unexpected").unwrap();
-    assert!(!store.admit(&document).status.success());
+    store.refuse(&document, "CONFIG_INVARIANT", "sidecar");
     assert_eq!(fs::read(&wal).unwrap(), b"unexpected");
     assert!(before == fs::read(&store.path).unwrap());
 }
