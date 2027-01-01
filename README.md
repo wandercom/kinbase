@@ -318,6 +318,24 @@ revocation. The output schema is `kinbase-read-view/1`. Each entry in
 an empty array. The command creates no reader credentials or network endpoint.
 Anyone with the file can read the underlying store, so keep the file private.
 
+## Admit signed documents into a backup copy
+
+An authority can sign a document on their own machine. An operator who holds
+a Company backup, but no private key, can then admit it into a working copy:
+
+```sh
+kinbase --json company admit --database "$COPY_PATH" \
+  --company-id "$COMPANY_ID" --root-sha256 "$ROOT_DIGEST" \
+  --documents "$SIGNED_JSONL"
+```
+
+`--documents` holds signed authority registries and fact-events, one JSON
+document per line. Each gets the same signature, scope, revocation and replay
+checks as the matching service endpoint, in order. The same file rules as
+`read-view` apply. The command stops at the first refusal and may leave
+earlier documents admitted, so work on a copy and discard it on failure. On
+success the copy is closed and has no sidecar files.
+
 ## Building and running
 
 With Nix flakes enabled:

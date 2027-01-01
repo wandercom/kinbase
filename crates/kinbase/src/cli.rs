@@ -123,6 +123,16 @@ fn dispatch(json: bool, command: Command, native_stop: &mut bool) -> Result<(), 
                 crate::output::emit(&view["facts"], false);
             }
         }
+        Command::Company(CompanyCommand::Admit {
+            database,
+            company_id,
+            root_sha256,
+            documents,
+        }) => {
+            let admitted =
+                crate::company::admit::admit(&database, &company_id, &root_sha256, &documents)?;
+            crate::output::emit(&admitted, json);
+        }
         Command::Company(CompanyCommand::Usage {
             config,
             since,

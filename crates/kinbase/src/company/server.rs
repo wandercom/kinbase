@@ -1361,6 +1361,10 @@ fn fact_detail(
     ))
 }
 
+/// How an offline admission names itself in nonce and audit rows.
+const OFFLINE_OPERATOR: &str = "offline-operator";
+const OFFLINE_NONCE_RETENTION_SECONDS: i64 = 7 * 24 * 3600;
+
 /// Admit a fact event (architecture §2 admission order): parse once; verify
 /// canonical bytes, domain, signature, scope, and revocation cursor; then
 /// the idempotent destination transaction keyed by content digest.
@@ -1406,6 +1410,69 @@ fn admit_fact(
             ),
         ));
     };
+    let retention = state.config.nonce_retention_seconds;
+    admit_event(db, retention, auth, trust_state, document, approval, now)
+}
+
+/// Admit one document that was signed elsewhere: a registry publication or a
+/// fact-event. The same checks and the same transaction as the two endpoints,
+/// for an operator who holds the closed store but not the root private key.
+pub(crate) fn admit_signed(
+    db: &CompanyDb,
+    root: &PublicKey,
+    document: Value,
+) -> Result<Value, ContractError> {
+    let now = crate::time::now_rfc3339_millis();
+    let trust_state = trust::load(db, root)?;
+    // Not a client of the service: no token, no capability, no key.
+    let auth = AuthContext {
+        token: super::db::TokenRow {
+            digest: String::new(),
+            role: "operator".to_owned(),
+            scopes: Vec::new(),
+            authority_scopes: Vec::new(),
+            principal_id: OFFLINE_OPERATOR.to_owned(),
+            bound_client_key: None,
+        },
+        client_key: OFFLINE_OPERATOR.to_owned(),
+        principal_key: OFFLINE_OPERATOR.to_owned(),
+    };
+    let answer = match crate::json::get_str(&document, "schema") {
+        Some(crate::model::REGISTRY_SCHEMA) => {
+            publish_registry(db, &auth, &trust_state, Some(document), &now)
+        }
+        Some(crate::model::EVENT_SCHEMA)
+            if crate::json::get_str(&document, "event_id").is_some_and(|id| !id.trim().is_empty()) =>
+        {
+            admit_event(
+                db,
+                OFFLINE_NONCE_RETENTION_SECONDS,
+                &auth,
+                &trust_state,
+                document,
+                None,
+                &now,
+            )
+        }
+        _ => Err(refuse(
+            400,
+            ContractError::invariant(
+                "only a signed authority registry or a named fact-event is admitted offline",
+            ),
+        )),
+    };
+    answer.map(|(_, receipt)| receipt).map_err(|(_, error)| error)
+}
+
+fn admit_event(
+    db: &CompanyDb,
+    nonce_retention_seconds: i64,
+    auth: &AuthContext,
+    trust_state: &TrustState,
+    document: Value,
+    approval: Option<Value>,
+    now: &str,
+) -> Handled {
     let bytes = crate::json::canonical_bytes(&document);
     if bytes.len() > crate::model::MAX_EVENT_BYTES {
         return Err(refuse(
@@ -1644,7 +1711,7 @@ fn admit_fact(
         .as_ref()
         .and_then(|token| crate::json::get_str(token, "nonce").map(str::to_owned))
         .unwrap_or_else(|| digest.clone());
-    let expires_at = crate::time::plus_seconds(now, state.config.nonce_retention_seconds)
+    let expires_at = crate::time::plus_seconds(now, nonce_retention_seconds)
         .unwrap_or_else(|_| now.to_owned());
     let reserved_receipt = json!({"schema": crate::model::RECEIPT_SCHEMA, "destination": "company", "status": "reserved"});
     let transaction: Result<(u16, Value), (u16, ContractError)> = (|| {

@@ -136,6 +136,20 @@ pub enum CompanyCommand {
         #[arg(long)]
         authority_scope: String,
     },
+    /// Admit documents signed elsewhere into a private working copy of a Company backup.
+    Admit {
+        /// Absolute path to a closed, owner-only copy. Discard it if this command fails.
+        #[arg(long)]
+        database: PathBuf,
+        #[arg(long)]
+        company_id: String,
+        /// Lowercase SHA-256 of the root public key's canonical hex text, without a newline.
+        #[arg(long)]
+        root_sha256: String,
+        /// Signed registry publications and fact-events, one JSON document per line.
+        #[arg(long)]
+        documents: PathBuf,
+    },
     /// Summarize who has used the Company service, how, and how much:
     /// totals and breakdowns by principal, client, action and time window.
     Usage {

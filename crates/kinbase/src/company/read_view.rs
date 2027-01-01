@@ -36,18 +36,7 @@ pub fn read(
     db.connection
         .execute_batch("PRAGMA trusted_schema=OFF; BEGIN DEFERRED")
         .map_err(db::sqlite_error("open read snapshot"))?;
-    if !db.has_table("meta")?
-        || db.meta("schema_version")? != Some(db::COMPANY_SCHEMA_VERSION.to_string())
-        || db.meta("company_id")?.as_deref() != Some(company)
-    {
-        return Err(ContractError::invariant(
-            "wrong Company or unsupported backup schema",
-        ));
-    }
-    let root = PublicKey::from_hex(&db.meta("root_public_key")?.unwrap_or_default())?;
-    if crate::hash::sha256_text(&root.to_hex()) != root_sha256 {
-        return Err(ContractError::invariant("Company root digest mismatch"));
-    }
+    let root = pinned_root(&db, company, root_sha256)?;
     let trust = trust::load(&db, &root)?;
     let input = reduction::company_reducer_input(&db, &trust, &crate::time::now_rfc3339_millis())?;
     // Reduce the complete store first. Filtering the input could hide an
@@ -89,10 +78,31 @@ pub fn read(
     Ok(value)
 }
 
+/// The root this store names, once the store is known to be this Company's.
+pub(super) fn pinned_root(
+    db: &db::CompanyDb,
+    company: &str,
+    root_sha256: &str,
+) -> Result<PublicKey, ContractError> {
+    if !db.has_table("meta")?
+        || db.meta("schema_version")? != Some(db::COMPANY_SCHEMA_VERSION.to_string())
+        || db.meta("company_id")?.as_deref() != Some(company)
+    {
+        return Err(ContractError::invariant(
+            "wrong Company or unsupported backup schema",
+        ));
+    }
+    let root = PublicKey::from_hex(&db.meta("root_public_key")?.unwrap_or_default())?;
+    if crate::hash::sha256_text(&root.to_hex()) != root_sha256 {
+        return Err(ContractError::invariant("Company root digest mismatch"));
+    }
+    Ok(root)
+}
+
 /// An ordinary read-only WAL connection may create or consume adjacent
 /// journals. This interface accepts only a closed, independently verified
 /// file in a directory the caller controls. The caller must keep it immutable.
-fn open_backup(path: &Path) -> Result<db::CompanyDb, ContractError> {
+pub(super) fn open_backup(path: &Path) -> Result<db::CompanyDb, ContractError> {
     let metadata = path
         .symlink_metadata()
         .map_err(|_| ContractError::invariant("Company backup is unavailable"))?;
