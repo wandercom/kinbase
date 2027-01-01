@@ -3693,10 +3693,19 @@ fn squeeze(statement: &str) -> String {
     crate::scanner::squeeze(statement)
 }
 
-fn fact_id_for(logical_key: &str, statement_digest: &str) -> String {
+fn fact_statement(observation: &Observation, store_kind: &str) -> (Option<String>, String) {
+    if store_kind == "personal" {
+        return (None, String::new());
+    }
+    let statement = observation.statement.clone().unwrap_or_default();
+    let statement_digest = crate::hash::sha256_text(&squeeze(&statement));
+    (Some(statement), statement_digest)
+}
+
+fn fact_id_for(logical_key: &str, identity_suffix: &str) -> String {
     format!(
         "dfact_{}",
-        &crate::hash::sha256_text(&format!("{logical_key}\0{statement_digest}"))[..40]
+        &crate::hash::sha256_text(&format!("{logical_key}\0{identity_suffix}"))[..40]
     )
 }
 
@@ -3770,9 +3779,8 @@ impl FactBuilder<'_> {
         state: &str,
         reason: &str,
     ) -> String {
-        let personal = store_for(&head.source_kind) == "personal";
-        let statement = head.statement.clone().unwrap_or_default();
-        let statement_digest = crate::hash::sha256_text(&squeeze(&statement));
+        let store_kind = store_for(&head.source_kind);
+        let (statement, statement_digest) = fact_statement(head, store_kind);
         let logical_key = head
             .logical_key
             .clone()
@@ -3814,20 +3822,20 @@ impl FactBuilder<'_> {
                     evidence_refs: evidence_ids,
                     affected_logical_keys: vec![narrowed_key],
                     source_kind: head.source_kind.clone(),
-                    store_kind: store_for(&head.source_kind).to_owned(),
+                    store_kind: store_kind.to_owned(),
                 });
             }
         }
         self.view.facts.push(DerivedFact {
             fact_id: fact_id.clone(),
             logical_key,
-            statement: if personal { None } else { Some(statement) },
+            statement,
             statement_digest,
             state: state.to_owned(),
             disposition: head.disposition.clone(),
             atom_kind: head.atom_kind.clone().unwrap_or_else(|| "claim".to_owned()),
             source_kind: head.source_kind.clone(),
-            store_kind: store_for(&head.source_kind).to_owned(),
+            store_kind: store_kind.to_owned(),
             evidence_refs: evidence.clone(),
             support_event_ids: if state == "current" {
                 evidence
@@ -3888,9 +3896,8 @@ impl FactBuilder<'_> {
     /// A historical row for every observation that no longer supports a
     /// current fact, so history stays addressable from its own evidence.
     fn push_history(&mut self, observation: &Observation, state: &str, reason: &str) {
-        let personal = store_for(&observation.source_kind) == "personal";
-        let statement = observation.statement.clone().unwrap_or_default();
-        let statement_digest = crate::hash::sha256_text(&squeeze(&statement));
+        let store_kind = store_for(&observation.source_kind);
+        let (statement, statement_digest) = fact_statement(observation, store_kind);
         let logical_key = observation
             .logical_key
             .clone()
@@ -3902,7 +3909,7 @@ impl FactBuilder<'_> {
                 &format!("history\0{}", observation.observation_id),
             ),
             logical_key,
-            statement: if personal { None } else { Some(statement) },
+            statement,
             statement_digest,
             state: state.to_owned(),
             disposition: observation.disposition.clone(),
@@ -3911,7 +3918,7 @@ impl FactBuilder<'_> {
                 .clone()
                 .unwrap_or_else(|| "claim".to_owned()),
             source_kind: observation.source_kind.clone(),
-            store_kind: store_for(&observation.source_kind).to_owned(),
+            store_kind: store_kind.to_owned(),
             evidence_refs: vec![observation.observation_id.clone()],
             support_event_ids: Vec::new(),
             independent_support_count: 0,
